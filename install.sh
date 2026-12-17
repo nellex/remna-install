@@ -7,6 +7,7 @@ umask 077
 readonly STATE_DIR=/opt/remna-install
 readonly NODE_DIR=/opt/remnanode
 readonly WS_PORT=27020 TCP_PORT=27021 HTTP_PORT=18080
+readonly NAME_RULE='Имя ноды: от 1 до 31 символа. Начните со строчной латинской буквы, далее допустимы a-z, 0-9 и дефис.'
 readonly NODE_IMAGE=remnawave/node@sha256:3d5fde656a36920f53c5c080f2dc821df8318f453803b07c4e5242752a549d69
 NAME='' MGMT_IP='' CLIENT_IP='' CLIENT_PREFIX='' IFACE='' WS_DOMAIN='' TCP_DOMAIN='' WS_PATH='' NODE_PORT='' EMAIL=''
 SECRET_FILE='' RENDER_DIR='' WORK_DIR='' MODE=install NON_INTERACTIVE=0 PHASE=arguments
@@ -158,11 +159,20 @@ prompt() {
     if ! { exec 3<>/dev/tty; } 2>/dev/null; then
         die "нет терминала; укажите параметры и --non-interactive"
     fi
-    printf '%s%s: ' "$label" "${default:+ [$default]}" >&3
-    IFS= read -r answer <&3 || die "ввод отменён"
+    # Pasted values can contain non-breaking spaces, zero-width spaces or a BOM.
+    # Only trim the edges of public answers. SECRET_KEY has a separate reader.
+    local LC_ALL=C.UTF-8
+    local padding=$'\u00a0\u202f\u200b\ufeff'
+    while :; do
+        printf '%s%s: ' "$label" "${default:+ [$default]}" >&3
+        IFS= read -r answer <&3 || die 'ввод отменён'
+        answer=${answer#"${answer%%[![:space:]"$padding"]*}"}
+        answer=${answer%"${answer##*[![:space:]"$padding"]}"}
+        [[ -n $answer || -n $default ]] && break
+        warn 'Введите значение.'
+    done
     exec 3>&-
     printf -v "$variable" '%s' "${answer:-$default}"
-    [[ -n ${!variable} ]] || die "$label не задан"
 }
 
 choose() {
@@ -196,6 +206,11 @@ select_components() {
     fi
 }
 
+valid_node_name() {
+    local LC_ALL=C
+    [[ $1 =~ ^[a-z][a-z0-9-]{0,30}$ ]]
+}
+
 valid_ipv4() {
     local ip=$1 octet
     local -a octets
@@ -225,7 +240,13 @@ address_info() {
 collect_settings() {
     local suggested='' route='' field='' existing_iface='' existing_prefix=''
     local -a fields
-    [[ -n $NAME ]] || prompt NAME 'Имя ноды в панели (например node01)'
+    if [[ -z $NAME ]]; then
+        while :; do
+            prompt NAME 'Имя ноды в панели (например node01)'
+            valid_node_name "$NAME" && break
+            warn "$NAME_RULE"
+        done
+    fi
     if [[ $MODE == install ]]; then
         route=$(ip -4 route get 1.1.1.1)
         read -r -a fields <<< "$route"
@@ -260,7 +281,7 @@ collect_settings() {
 }
 
 validate_settings() {
-    [[ $NAME =~ ^[a-z][a-z0-9-]{0,30}$ ]] || die 'имя: строчные латинские буквы, цифры и дефис'
+    valid_node_name "$NAME" || die "$NAME_RULE"
     if ! valid_ipv4 "$MGMT_IP" || ! valid_ipv4 "$CLIENT_IP"; then die 'некорректный IPv4'; fi
     [[ $MGMT_IP != "$CLIENT_IP" ]] || die 'IP A и IP B должны отличаться'
     [[ $MGMT_IP != 0.0.0.0 && $CLIENT_IP != 0.0.0.0 ]] || die 'укажите адреса A и B, а не все интерфейсы'
