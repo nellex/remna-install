@@ -30,6 +30,7 @@ usage() {
     cat <<'HELP'
 Использование: bash install.sh [параметры]
 Без параметров — интерактивная установка через /dev/tty.
+SECRET_KEY и ссылка VLESS видны при вводе. Не включайте их в скриншоты и записи терминала.
 
   --name NAME            имя ноды для панели, например node01
   --mgmt-ip IP           IP A: панель и выход. По умолчанию src default route
@@ -48,7 +49,7 @@ usage() {
   --summary              вывести сохранённую таблицу установленной ноды
   --check                диагностика установленной ноды без изменения настроек
   --check-tcp            проверить TCP на старой или новой ноде без изменений;
-                         ссылку vless:// вводите только в скрытом запросе на VPS
+                         вставьте ссылку vless:// по запросу или нажмите Enter для пропуска
   --help                 эта справка
 
 Дополнения (в автоматическом режиме по умолчанию пропущены):
@@ -689,10 +690,8 @@ prepare_secret() {
         secret=$(cat -- "$SECRET_FILE")
     else
         ((NON_INTERACTIVE == 0)) || die 'нужен --secret-file с ключом из панели'
-        if ! { exec 3<>/dev/tty; } 2>/dev/null; then die 'нет терминала для скрытого ввода SECRET_KEY'; fi
-        printf 'SECRET_KEY из docker-compose панели (ввод скрыт): ' >&3
-        IFS= read -rs secret <&3 || die 'ввод ключа отменён'
-        printf '\n' >&3
+        if ! { exec 3<>/dev/tty; } 2>/dev/null; then die 'нет терминала для ввода SECRET_KEY; укажите --secret-file'; fi
+        IFS= read -er -p 'SECRET_KEY из docker-compose панели (ввод виден, Ctrl+U — очистить): ' secret <&3 2>&3 || die 'ввод ключа отменён'
         exec 3>&-
     fi
     mkdir -p -- "$NODE_DIR"
@@ -1773,7 +1772,7 @@ check_tcp() {
     [[ $records != *:* ]] || die 'обнаружена AAAA-запись TCP-домена, а nginx слушает только IPv4'
     log 'DNS TCP: IP B, без AAAA'
     python3 -I - "$CLIENT_IP" "$TCP_DOMAIN" "$TCP_PORT" "$NON_INTERACTIVE" <<'PY'
-import getpass, socket, ssl, struct, sys, uuid, warnings
+import socket, ssl, struct, sys, uuid
 from urllib.parse import parse_qs, urlsplit
 
 ip, domain, backend, unattended = sys.argv[1:]
@@ -1791,11 +1790,17 @@ except OSError:
 
 if unattended == '1':
     sys.exit(0)
-warnings.simplefilter('error', getpass.GetPassWarning)
+# stdin carries this Python script. Read the link directly from the terminal.
 try:
-    link = getpass.getpass('Ссылка vless:// TCP из подписки (скрыто; Enter — пропустить): ').strip()
-except (EOFError, getpass.GetPassWarning):
-    sys.exit('Нет защищённого терминала. Для проверки без ссылки укажите --non-interactive.')
+    with open('/dev/tty', encoding='utf-8') as tty, open('/dev/tty', 'w', encoding='utf-8') as screen:
+        print('Ссылка vless:// TCP из подписки (ввод виден, Ctrl+U — очистить, Enter — пропустить): ',
+              end='', file=screen, flush=True)
+        link = tty.readline()
+except OSError:
+    sys.exit('Нет терминала. Для проверки без ссылки укажите --non-interactive.')
+if not link:
+    sys.exit('Ввод ссылки отменён.')
+link = link.strip()
 if not link:
     print('Проверка VLESS пропущена.')
     sys.exit(0)
