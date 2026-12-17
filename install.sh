@@ -10,11 +10,17 @@ readonly WS_PORT=27020 TCP_PORT=27021 HTTP_PORT=18080
 readonly NODE_IMAGE=remnawave/node@sha256:3d5fde656a36920f53c5c080f2dc821df8318f453803b07c4e5242752a549d69
 NAME='' MGMT_IP='' CLIENT_IP='' CLIENT_PREFIX='' IFACE='' WS_DOMAIN='' TCP_DOMAIN='' WS_PATH='' NODE_PORT='' EMAIL=''
 SECRET_FILE='' RENDER_DIR='' WORK_DIR='' MODE=install NON_INTERACTIVE=0 PHASE=arguments
+WARP='' PSIPHON='' OPTIMIZE='' ZRAM='' XANMOD='' ONLY='' TUNED=0
+WARP_PROFILE='' WARP_JSON='' SOCKS_GATEWAY=''
+FAILED=()
 
 die() { printf 'Ошибка: %s\n' "$*" >&2; exit 1; }
 log() { printf '\n==> %s\n' "$*"; }
+warn() { printf 'Внимание: %s\n' "$*" >&2; }
 cleanup() { if [[ -n $WORK_DIR ]]; then rm -rf -- "$WORK_DIR"; fi; }
-on_error() { printf 'Установка остановлена: этап %s, строка %s. Исправьте причину и повторите ту же команду.\n' "$PHASE" "$1" >&2; }
+on_error() {
+    if [[ $- == *e* ]]; then printf 'Ошибка на этапе %s, строка %s.\n' "$PHASE" "$1" >&2; fi
+}
 
 usage() {
     cat <<'HELP'
@@ -33,9 +39,28 @@ usage() {
   --email EMAIL          email Let's Encrypt
   --secret-file PATH     файл с SECRET_KEY из панели (не hex-ключ собственного изготовления)
   --non-interactive      вместо вопросов завершаться при нехватке параметров
-  --render DIR           только создать конфиги и таблицу в DIR; без root/сети/секретов
+  --render DIR           только создать конфиги и таблицу в DIR, без root и сети
   --summary              вывести сохранённую таблицу установленной ноды
+  --check                диагностика установленной ноды без изменения настроек
   --help                 эта справка
+
+Дополнения (в автоматическом режиме по умолчанию пропущены):
+  --warp                 WireGuard в Xray; регистрация через wgcf означает принятие
+                         https://www.cloudflare.com/application/terms/
+  --warp-profile FILE    вместо регистрации использовать приватный файл формата wgcf
+                         (также для --render; JSON будет содержать приватный ключ!)
+  --psiphon              приватный SOCKS5, без HTTP и объёмных тестов скорости
+  --psiphon-gateway IP   только --render: внутренний IPv4 шлюза сети RemnaNode
+  --optimize             BBR, буферы, очереди, лимиты и ротация журналов
+  --zram                 дополнительно к оптимизации: ZRAM на небольших VPS
+  --xanmod               XanMod LTS последним, без постоянного репозитория APT
+  --no-warp, --no-psiphon, --no-optimize, --no-zram, --no-xanmod
+                         пропустить этап, уже установленные компоненты не удалять
+  --only ЭТАП            на установленной ноде: warp, psiphon, optimize или xanmod
+                         (--only warp принимает те же условия, что --warp)
+
+Профиль: DIRECT по умолчанию. Выбор трафика для warp-out и psiphon-out (TCP)
+настройте в панели. Перезагрузка — только по явному подтверждению в терминале.
 
 Только новый Debian 13 amd64 или повторный запуск этой установки.
 Существующие nginx/remnanode без состояния этого установщика не перезаписываются.
@@ -43,13 +68,26 @@ SSH, firewall, default route и основная конфигурация сет
 HELP
 }
 
+set_mode() {
+    [[ $MODE == install ]] || die 'выберите один режим: --render, --summary, --check или --only'
+    MODE=$1
+}
+
 parse_args() {
+    local option enabled
     while (($#)); do
         case $1 in
             --help|-h) usage; MODE=help; return ;;
-            --summary) MODE=summary; shift; continue ;;
+            --summary|--check) set_mode "${1#--}"; shift; continue ;;
             --non-interactive) NON_INTERACTIVE=1; shift; continue ;;
-            --name|--mgmt-ip|--client-ip|--client-prefix|--interface|--ws-domain|--tcp-domain|--ws-path|--node-port|--email|--secret-file|--render)
+            --warp|--no-warp|--psiphon|--no-psiphon|--optimize|--no-optimize|--zram|--no-zram|--xanmod|--no-xanmod)
+                option=${1#--}; enabled=1
+                if [[ $option == no-* ]]; then option=${option#no-}; enabled=0; fi
+                option=${option^^}
+                [[ -z ${!option} ]] || die "повторный параметр $1"
+                printf -v "$option" '%s' "$enabled"
+                shift; continue ;;
+            --name|--mgmt-ip|--client-ip|--client-prefix|--interface|--ws-domain|--tcp-domain|--ws-path|--node-port|--email|--secret-file|--render|--only|--warp-profile|--psiphon-gateway)
                 (($# >= 2)) && [[ -n $2 && $2 != --* ]] || die "$1 требует значение" ;;
             *) die "неизвестный параметр $1" ;;
         esac
@@ -59,10 +97,44 @@ parse_args() {
             --ws-domain) WS_DOMAIN=$2 ;; --tcp-domain) TCP_DOMAIN=$2 ;;
             --ws-path) WS_PATH=$2 ;; --node-port) NODE_PORT=$2 ;; --email) EMAIL=$2 ;;
             --secret-file) SECRET_FILE=$2 ;;
-            --render) RENDER_DIR=$2; MODE=render; NON_INTERACTIVE=1 ;;
+            --render) set_mode render; RENDER_DIR=$2; NON_INTERACTIVE=1 ;;
+            --warp-profile) WARP_PROFILE=$2 ;;
+            --psiphon-gateway) SOCKS_GATEWAY=$2 ;;
+            --only) set_mode only; ONLY=$2 ;;
         esac
         shift 2
     done
+    if [[ $MODE == only || $MODE == check || $MODE == summary ]]; then
+        [[ -z $NAME$MGMT_IP$CLIENT_IP$CLIENT_PREFIX$IFACE$WS_DOMAIN$TCP_DOMAIN$WS_PATH$NODE_PORT$EMAIL$SECRET_FILE ]] ||
+            die 'этот режим использует только сохранённые параметры ноды'
+        [[ -z $WARP$PSIPHON$OPTIMIZE$XANMOD ]] || die 'не смешивайте режим обслуживания и выбор этапов'
+        [[ -z $WARP_PROFILE || $ONLY == warp ]] || die '--warp-profile доступен с --only warp'
+        [[ -z $ZRAM || $ONLY == optimize ]] || die '--zram доступен с --only optimize'
+        if [[ $MODE == only ]]; then
+            WARP=0 PSIPHON=0 OPTIMIZE=0 XANMOD=0
+            case $ONLY in
+                warp) WARP=1 ;; psiphon) PSIPHON=1 ;; optimize) OPTIMIZE=1 ;; xanmod) XANMOD=1 ;;
+                *) die '--only: warp, psiphon, optimize или xanmod' ;;
+            esac
+        fi
+    fi
+    if [[ -n $WARP_PROFILE ]]; then
+        [[ $WARP != 0 && -s $WARP_PROFILE && -f $WARP_PROFILE ]] || die 'нужен непустой файл wgcf без --no-warp'
+        WARP=1
+    fi
+    if [[ $ZRAM == 1 ]]; then
+        [[ $OPTIMIZE != 0 ]] || die '--zram несовместим с --no-optimize'
+        OPTIMIZE=1
+    fi
+    [[ -z $SOCKS_GATEWAY || $MODE == render ]] || die '--psiphon-gateway допустим только с --render'
+    if [[ $MODE == render ]]; then
+        [[ $XANMOD != 1 && $ZRAM != 1 && -z $SECRET_FILE ]] || die '--render не запускает системные этапы и не принимает SECRET_KEY'
+        [[ $WARP != 1 || -n $WARP_PROFILE ]] || die 'для --render нужен --warp-profile FILE'
+        [[ $PSIPHON != 1 || -n $SOCKS_GATEWAY ]] || die 'для --render нужен --psiphon-gateway IP'
+        [[ $PSIPHON != 0 || -z $SOCKS_GATEWAY ]] || die '--no-psiphon несовместим с --psiphon-gateway'
+        [[ -z $SOCKS_GATEWAY || $NODE_PORT != 1080 ]] || die 'порт 1080 уже выделен API ноды'
+        TUNED=${OPTIMIZE:-0}
+    fi
 }
 
 # Public settings are data, never sourced as shell code. Explicit flags win.
@@ -91,6 +163,37 @@ prompt() {
     exec 3>&-
     printf -v "$variable" '%s' "${answer:-$default}"
     [[ -n ${!variable} ]] || die "$label не задан"
+}
+
+choose() {
+    local flag=$1 question=$2 default=$3 choice
+    [[ -z ${!flag} ]] || return 0
+    if ((NON_INTERACTIVE)); then printf -v "$flag" 0; return; fi
+    while :; do
+        prompt choice "$question" "$default"
+        case ${choice,,} in
+            y|yes|д|да) printf -v "$flag" 1; return ;;
+            n|no|н|нет) printf -v "$flag" 0; return ;;
+            *) warn 'Ответьте да или нет.' ;;
+        esac
+    done
+}
+
+select_components() {
+    log 'Дополнительные компоненты'
+    if [[ -n $WARP_JSON ]]; then WARP=${WARP:-0}; fi
+    if [[ -n $SOCKS_GATEWAY ]]; then PSIPHON=${PSIPHON:-0}; fi
+    choose WARP 'Подключить WARP и принять условия Cloudflare (https://www.cloudflare.com/application/terms/)?' нет
+    choose PSIPHON 'Установить Psiphon (SOCKS5, нужен /dev/net/tun)?' да
+    if ((PSIPHON)) && [[ $NODE_PORT == 1080 ]]; then die 'порт 1080 уже выделен API ноды'; fi
+    choose OPTIMIZE 'Оптимизировать сеть, лимиты и журналы?' да
+    if ((OPTIMIZE)) && awk '/^MemTotal:/ {exit ($2 > 2097152)}' /proc/meminfo; then
+        choose ZRAM 'Включить сжатый swap ZRAM, если нет другого swap?' нет
+    fi
+    ZRAM=${ZRAM:-0}
+    if [[ $OPTIMIZE == 1 && $TUNED == 0 && -s $STATE_DIR/panel-summary.md ]]; then
+        warn 'Применение новых лимитов пересоздаст контейнер RemnaNode и прервёт активные соединения.'
+    fi
 }
 
 valid_ipv4() {
@@ -123,7 +226,6 @@ collect_settings() {
     local suggested='' route='' field='' existing_iface='' existing_prefix=''
     local -a fields
     [[ -n $NAME ]] || prompt NAME 'Имя ноды в панели (например node01)'
-    [[ $NAME =~ ^[a-z][a-z0-9-]{0,30}$ ]] || die 'имя: строчные латинские буквы, цифры и дефис'
     if [[ $MODE == install ]]; then
         route=$(ip -4 route get 1.1.1.1)
         read -r -a fields <<< "$route"
@@ -158,10 +260,12 @@ collect_settings() {
 }
 
 validate_settings() {
+    [[ $NAME =~ ^[a-z][a-z0-9-]{0,30}$ ]] || die 'имя: строчные латинские буквы, цифры и дефис'
     if ! valid_ipv4 "$MGMT_IP" || ! valid_ipv4 "$CLIENT_IP"; then die 'некорректный IPv4'; fi
     [[ $MGMT_IP != "$CLIENT_IP" ]] || die 'IP A и IP B должны отличаться'
+    [[ $MGMT_IP != 0.0.0.0 && $CLIENT_IP != 0.0.0.0 ]] || die 'укажите адреса A и B, а не все интерфейсы'
     [[ $CLIENT_PREFIX =~ ^([1-9]|[12][0-9]|3[0-2])$ ]] || die 'префикс IP B: 1–32'
-    [[ $IFACE =~ ^[a-zA-Z0-9_.:-]+$ ]] || die 'некорректное имя интерфейса'
+    [[ $IFACE =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.:-]{0,14}$ ]] || die 'некорректное имя интерфейса'
     if ! valid_domain "$WS_DOMAIN" || ! valid_domain "$TCP_DOMAIN"; then die 'некорректный домен (только ASCII / punycode, без схемы URL)'; fi
     [[ $WS_DOMAIN != "$TCP_DOMAIN" ]] || die 'для WS и TCP/TLS нужны разные домены'
     [[ $WS_PATH =~ ^/[a-zA-Z0-9/_-]{1,160}$ ]] || die 'путь WS: / и латинские буквы, цифры, дефис, подчёркивание'
@@ -178,13 +282,18 @@ settings() {
 }
 
 render_main_nginx() {
-    cat <<'NGINX'
+    local workers='events { worker_connections 768; }'
+    if ((TUNED)); then
+        workers='worker_rlimit_nofile 65536;
+events { worker_connections 8192; }'
+    fi
+    cat <<NGINX
 user www-data;
 worker_processes auto;
 pid /run/nginx.pid;
 error_log /var/log/nginx/error.log;
 include /etc/nginx/modules-enabled/*.conf;
-events { worker_connections 768; }
+$workers
 http {
     include /etc/nginx/mime.types;
     default_type application/octet-stream;
@@ -263,6 +372,16 @@ EOF
 }
 
 render_compose() {
+    local limits=''
+    if ((TUNED)); then
+        limits="    ulimits:
+      nofile: {soft: 262144, hard: 262144}
+    sysctls:
+      net.ipv4.ip_local_reserved_ports: \"$NODE_PORT,$WS_PORT,$TCP_PORT\"
+      net.ipv4.udp_rmem_min: \"16384\"
+      net.ipv4.udp_wmem_min: \"16384\"
+"
+    fi
     cat <<EOF
 services:
   remnanode:
@@ -277,7 +396,7 @@ services:
       - "127.0.0.1:$WS_PORT:$WS_PORT/tcp"
       - "127.0.0.1:$TCP_PORT:$TCP_PORT/tcp"
     networks: [egress]
-    logging:
+${limits}    logging:
       driver: local
       options:
         max-size: "10m"
@@ -308,6 +427,17 @@ EOF
 }
 
 render_profile() {
+    local extra=''
+    if [[ -n $WARP_JSON ]]; then
+        [[ -s $WARP_JSON ]] || die 'нет проверенного профиля WARP'
+        extra=",
+    $(<"$WARP_JSON")"
+    fi
+    if [[ -n $SOCKS_GATEWAY ]]; then
+        validate_gateway "$SOCKS_GATEWAY"
+        extra+=",
+    {\"tag\": \"psiphon-out\", \"protocol\": \"socks\", \"settings\": {\"address\": \"$SOCKS_GATEWAY\", \"port\": 1080}}"
+    fi
     cat <<EOF
 {
   "log": {"loglevel": "warning"},
@@ -333,7 +463,7 @@ render_profile() {
   ],
   "outbounds": [
     {"tag": "DIRECT", "protocol": "freedom", "settings": {"domainStrategy": "UseIPv4"}},
-    {"tag": "BLOCK", "protocol": "blackhole", "settings": {}}
+    {"tag": "BLOCK", "protocol": "blackhole", "settings": {}}$extra
   ],
   "routing": {
     "domainStrategy": "AsIs",
@@ -379,6 +509,16 @@ TLS завершается в nginx. В профиле Xray оба inbound им�
 создать два хоста по таблице и проверить соединение клиентом.
 До этого пользовательский трафик и связь с панелью не подтверждены.
 EOF
+    printf 'Повтор этапа: --only warp|psiphon|optimize|xanmod. После перезагрузки: --check.\n'
+    if [[ -n $WARP_JSON || -n $SOCKS_GATEWAY ]]; then
+        printf '\nВыход по умолчанию — DIRECT (IP A). В панели добавьте нужные правила перед последним DIRECT.\n'
+        if [[ -n $WARP_JSON ]]; then
+            printf 'warp-out: WireGuard в Xray. JSON содержит приватный ключ: передавайте только в свою панель.\n'
+        fi
+        if [[ -n $SOCKS_GATEWAY ]]; then
+            printf 'psiphon-out: SOCKS5 %s:1080, правила только для TCP, без UDP.\n' "$SOCKS_GATEWAY"
+        fi
+    fi
 }
 
 render_site() {
@@ -411,16 +551,18 @@ render_all() {
     local target=$1
     mkdir -p -- "$target"
     chmod 700 "$target"
-    render_main_nginx tls > "$target/nginx.conf"
     render_main_nginx http > "$target/nginx-http.conf"
     render_http > "$target/http.conf"
     render_stream > "$target/stream.conf"
-    render_compose > "$target/compose.yaml"
     render_address_unit > "$target/remna-address.service"
-    render_profile > "$target/xray-profile.json"
-    render_summary > "$target/panel-summary.md"
+    if [[ $MODE == render ]]; then
+        render_main_nginx tls > "$target/nginx.conf"
+        render_compose > "$target/compose.yaml"
+        render_profile > "$target/xray-profile.json"
+        render_summary > "$target/panel-summary.md"
+        settings > "$target/settings.conf"
+    fi
     render_site > "$target/index.html"
-    settings > "$target/settings.conf"
     cat > "$target/address-dependency.conf" <<'UNIT'
 [Unit]
 Requires=remna-address.service
@@ -478,7 +620,8 @@ prepare_secret() {
         printf '\n' >&3
         exec 3>&-
     fi
-    install -d -m 700 "$NODE_DIR"
+    mkdir -p -- "$NODE_DIR"
+    chmod 700 -- "$NODE_DIR"
     write_secret_env "$NODE_DIR/.env" "$secret"
     unset secret
 }
@@ -505,17 +648,212 @@ check_dns() {
 
 compose() { docker compose --project-name remna-node --project-directory "$NODE_DIR" --env-file "$NODE_DIR/.env" -f "$NODE_DIR/compose.yaml" "$@"; }
 
+apt_install() (
+    umask 022
+    apt-get -o DPkg::Lock::Timeout=120 --no-remove install -y "$@"
+)
+
+download_checked() {
+    local url=$1 digest=$2 dest=$3
+    curl -qfsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 90 -o "$dest" "$url"
+    printf '%s  %s\n' "$digest" "$dest" | sha256sum --status -c - || die 'SHA-256 загрузки не совпадает. Запуск запрещён.'
+}
+
+# Read wgcf data, never execute a WireGuard profile or pass private keys in argv.
+warp_outbound() {
+    local line field value section='' private='' public='' v4='' v6='' peer='' host port
+    while IFS= read -r line || [[ -n $line ]]; do
+        line=${line//[[:space:]]/}
+        case $line in
+            '[Interface]') [[ -z $section ]] || die 'повтор Interface'; section=interface; continue ;;
+            '[Peer]') [[ $section == interface ]] || die 'ожидается один Peer'; section=peer; continue ;;
+            ''|'#'*) continue ;;
+        esac
+        field=${line%%=*}; value=${line#*=}
+        case $section:$field in
+            interface:PrivateKey) private=$value ;;
+            interface:Address) IFS=, read -r v4 v6 <<< "$value" ;;
+            peer:PublicKey) public=$value ;;
+            peer:Endpoint) peer=$value ;;
+            interface:MTU|interface:DNS|peer:AllowedIPs|peer:PersistentKeepalive) ;;
+            *) die 'ожидается WireGuard-профиль в формате wgcf' ;;
+        esac
+    done < "$1"
+    [[ $private =~ ^[A-Za-z0-9+/]{43}=$ && $public =~ ^[A-Za-z0-9+/]{43}=$ ]] || die 'некорректные ключи WireGuard'
+    if [[ $v4 != */32 ]] || ! valid_ipv4 "${v4%/32}"; then die 'нужен IPv4/32 из профиля wgcf'; fi
+    if [[ -n $v6 ]]; then
+        [[ $v6 =~ ^[a-fA-F0-9:]+/128$ && $v6 == *:* ]] || die 'некорректный IPv6 в профиле wgcf'
+        v6=", \"$v6\""
+    fi
+    host=${peer%:*}; port=${peer##*:}
+    if [[ $peer != *:* || ! $port =~ ^[1-9][0-9]{0,4}$ ]] || ((port > 65535)); then die 'некорректный порт WARP'; fi
+    if [[ $host =~ ^[0-9.]+$ ]]; then valid_ipv4 "$host" || die 'некорректный IPv4 WARP'
+    else valid_domain "$host" || die 'ожидается домен WARP или IPv4'; fi
+    cat <<EOF
+{"tag": "warp-out", "protocol": "wireguard", "settings": {
+      "noKernelTun": true, "mtu": 1280, "secretKey": "$private",
+      "address": ["$v4"$v6],
+      "peers": [{"publicKey": "$public", "endpoint": "$peer", "keepAlive": 25}]
+    }}
+EOF
+}
+
+node_pid() {
+    local pid
+    pid=$(docker inspect -f '{{.State.Pid}}' remnanode) || return 1
+    [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
+    printf '%s\n' "$pid"
+}
+
+wait_listener() {
+    local pid
+    pid=$(node_pid)
+    timeout "$2" nsenter -t "$pid" -n bash -c 'until [[ -n $(ss -H -ltn "sport = :$1") ]]; do sleep 0.25; done' _ "$1"
+}
+
+# Probe from the actual bridge namespace, with no inherited proxy or bypass rules.
+socks_fetch() {
+    local pid
+    pid=$(node_pid)
+    nsenter -t "$pid" -n curl -qfsS --noproxy '' --socks5-hostname "$1" --connect-timeout 8 --max-time 20 "$2"
+}
+
+verify_warp() (
+    local cid='' port probe=$WORK_DIR/warp-probe.json
+    port=$(shuf -i 32768-60999 -n 1)
+    [[ $port != "$NODE_PORT" ]] || port=31000
+    cat > "$probe" <<EOF
+{"log":{"loglevel":"none"},
+ "inbounds":[{"listen":"127.0.0.1","port":$port,"protocol":"socks","settings":{"auth":"noauth"}}],
+ "outbounds":[$(<"$1")]}
+EOF
+    # The disposable Xray shares only the node's network, never its credentials.
+    trap 'if [[ -n $cid ]]; then docker rm -f "$cid" >/dev/null; fi' EXIT
+    cid=$(docker run --rm -d --pull never --network container:remnanode --cap-drop ALL --read-only --log-driver none \
+        --mount "type=bind,src=$probe,dst=/probe.json,readonly" --entrypoint /usr/bin/timeout \
+        "$NODE_IMAGE" 45 /usr/local/bin/xray run -c /probe.json)
+    wait_listener "$port" 8 || die 'не запустилась изолированная проверка WARP'
+    socks_fetch "127.0.0.1:$port" https://www.cloudflare.com/cdn-cgi/trace | grep -Ex 'warp=(on|plus)' >/dev/null ||
+        die 'Cloudflare не подтвердил WARP через Xray; проверьте доступность UDP на VPS'
+    log 'WARP: выход через WireGuard проверен из сети ноды'
+)
+
+install_warp() {
+    local profile=$WARP_PROFILE candidate=$WORK_DIR/warp-out.json
+    if [[ -n $profile && -s $STATE_DIR/warp-out.json ]]; then
+        warn 'Импортируйте профиль только с уникальным для этой ноды ключом WireGuard.'
+    fi
+    if [[ -z $profile && -s $STATE_DIR/warp-out.json ]]; then
+        log 'WARP уже настроен, использую прежний ключ без повторной регистрации.'
+        return
+    fi
+    if [[ -z $profile ]]; then
+        download_checked https://github.com/ViRb3/wgcf/releases/download/v2.3.1/wgcf_2.3.1_linux_amd64 \
+            4fb7a136aa470ece11d17949c7db07b040ec9c604742dc8680bcf1889f85d0c8 "$WORK_DIR/wgcf"
+        chmod 700 "$WORK_DIR/wgcf"
+        local account=$STATE_DIR/wgcf-account.toml
+        if [[ ! -s $account ]]; then
+            timeout 60 "$WORK_DIR/wgcf" register --config "$account" --accept-tos >/dev/null 2>&1 ||
+                die 'регистрация wgcf не удалась; можно указать --warp-profile FILE'
+        fi
+        chmod 600 "$account"
+        profile=$WORK_DIR/wgcf-profile.conf
+        timeout 60 "$WORK_DIR/wgcf" generate --config "$account" --profile "$profile" >/dev/null 2>&1 ||
+            die 'wgcf не смог получить профиль для сохранённого аккаунта'
+    fi
+    warp_outbound "$profile" > "$candidate"
+    if [[ -s $STATE_DIR/warp-out.json ]] && cmp -s "$candidate" "$STATE_DIR/warp-out.json"; then
+        log 'Указанный профиль WARP уже используется.'
+        return
+    fi
+    verify_warp "$candidate"
+    mv -f -- "$candidate" "$STATE_DIR/warp-out.json"
+}
+
+validate_gateway() {
+    valid_ipv4 "$1" && [[ $1 =~ ^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.) && $1 != "$MGMT_IP" && $1 != "$CLIENT_IP" ]] ||
+        die 'SOCKS5 разрешён только на частном IPv4 шлюза Docker, не на IP A/B'
+}
+
+node_gateway() {
+    local gw dev
+    gw=$(docker inspect -f "{{(index .NetworkSettings.Networks \"${NAME}_exit\").Gateway}}" remnanode)
+    validate_gateway "$gw"
+    read -r dev _ <<< "$(address_info "$gw")"
+    [[ -n $dev && $dev != "$IFACE" && -d /sys/class/net/$dev/bridge ]] || die 'шлюз сети ноды не на локальном мосту Docker'
+    printf '%s\n' "$gw"
+}
+
+verify_psiphon() {
+    local gateway=$1 observed
+    systemctl is-active --quiet vps-psiphon.service
+    systemctl is-active --quiet vps-psiphon-watchdog.timer
+    [[ $(node_gateway) == "$gateway" ]] || die 'шлюз изменился: повторите --only psiphon и обновите профиль панели'
+    [[ $(ss -H -ltn 'sport = :1080' | awk '{print $4}') == "$gateway:1080" ]] ||
+        die 'ожидался только приватный слушатель Psiphon на порту 1080'
+    observed=$(socks_fetch "$gateway:1080" https://checkip.amazonaws.com)
+    valid_ipv4 "$observed" && [[ $observed != "$MGMT_IP" && $observed != "$CLIENT_IP" ]] || die 'не подтверждён выход Psiphon'
+    log "Psiphon: SOCKS5 $gateway:1080 проверен из сети ноды"
+}
+
+install_psiphon() {
+    local gateway marker=$STATE_DIR/psiphon.managed file=/etc/default/vps-psiphon
+    local image=swarupsengupta2007/psiphon@sha256:3cf186a38868eb89d23c6c53357565df935dd91a50dec1117e44fab29262aedc
+    gateway=$(node_gateway)
+    if [[ ! -e $marker ]]; then
+        if [[ -e $file || -e /opt/vps-psiphon || -e /usr/local/sbin/vps-psiphon || -e /etc/systemd/system/vps-psiphon.service ]] ||
+            docker inspect vps-psiphon >/dev/null 2>&1 || ip link show vps-psiphon >/dev/null 2>&1; then
+            die 'найдена сторонняя установка vps-psiphon; она не будет заменена'
+        fi
+        [[ -z $(ip -4 rule show pref 5101) && -z $(ip -4 route show table all | grep -E ' table 5101( |$)' || :) ]] ||
+            die 'таблица маршрутизации или приоритет 5101 уже заняты'
+        [[ -z $(ss -H -ltn 'sport = :1080') ]] || die 'порт 1080 уже занят'
+    fi
+    if [[ -e $marker && -s $file && -x /usr/local/sbin/vps-psiphon-run && -f /etc/systemd/system/vps-psiphon-watchdog.timer ]] &&
+        grep -Fxq "BIND=$gateway" "$file" && grep -Fxq 'SOCKS_PORT=1080' "$file" && grep -Fxq 'PUBLISH_HTTP=0' "$file"; then
+        systemctl enable --now vps-psiphon.service vps-psiphon-watchdog.timer
+        timeout 30 bash -c 'until [[ -n $(ss -H -ltn "sport = :1080") ]]; do sleep 1; done' || die 'Psiphon не открыл SOCKS5'
+    else
+        download_checked https://raw.githubusercontent.com/Chara-Freedom/vps-psiphon/v1.9/psiphon_install.sh \
+            e780c9a2e70950c8ee656a554555134fdee3ce399f15b7a27eff329d786f4c3e "$WORK_DIR/psiphon.sh"
+        : > "$marker"
+        # Upstream also creates a source-specific TUN. Only SOCKS is used by bridge Xray.
+        (umask 022; env -i HOME=/root PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            bash "$WORK_DIR/psiphon.sh" --image "$image" --bind "$gateway" --socks-port 1080 --no-http --bulk-test-mb 0)
+    fi
+    verify_psiphon "$gateway"
+    printf '%s\n' "$gateway" > "$WORK_DIR/gateway"
+    mv -f "$WORK_DIR/gateway" "$STATE_DIR/psiphon.gateway"
+}
+
+load_components() {
+    if [[ -s $STATE_DIR/warp-out.json ]]; then WARP_JSON=$STATE_DIR/warp-out.json; fi
+    if [[ -s $STATE_DIR/psiphon.gateway ]]; then
+        SOCKS_GATEWAY=$(<"$STATE_DIR/psiphon.gateway")
+        validate_gateway "$SOCKS_GATEWAY"
+    fi
+    if [[ -e $STATE_DIR/limits.enabled ]]; then TUNED=1; fi
+}
+
 verify_install() {
-    local observed state
+    local observed state port
+    systemctl is-active --quiet docker
+    nginx -t
     systemctl is-active --quiet nginx
     systemctl is-active --quiet remna-address.service
     systemctl is-active --quiet certbot.timer
     state=$(docker inspect --format '{{.State.Running}}' remnanode)
     [[ $state == true ]] || die 'remnanode не запущен'
+    [[ $(docker port remnanode "$NODE_PORT/tcp") == "$MGMT_IP:$NODE_PORT" ]] || die 'API должен быть опубликован только на IP A'
+    for port in "$WS_PORT" "$TCP_PORT"; do
+        [[ $(docker port remnanode "$port/tcp") == "127.0.0.1:$port" ]] || die "порт $port должен быть опубликован только на localhost"
+    done
+    wait_listener "$NODE_PORT" 30 ||
+        die 'API RemnaNode не открыл порт в течение 30 секунд; проверьте SECRET_KEY и docker logs remnanode'
     # This checks the container network, not the host's default route.
     observed=$(docker exec remnanode sh -c 'wget -q -T 10 -O - https://checkip.amazonaws.com')
     [[ $observed == "$MGMT_IP" ]] || die "egress контейнера: $observed; ожидался $MGMT_IP"
-    curl --noproxy '*' --fail --silent --show-error --max-time 10 \
+    curl -q --noproxy '*' --fail --silent --show-error --max-time 10 \
         --resolve "$WS_DOMAIN:443:$CLIENT_IP" "https://$WS_DOMAIN/" > "$WORK_DIR/site-response.html"
     cmp -s "$WORK_DIR/site-response.html" "/var/www/$NAME/index.html" || die 'HTTPS ответил не сайтом этой ноды'
     timeout 10 openssl s_client -connect "$CLIENT_IP:443" -servername "$TCP_DOMAIN" \
@@ -524,16 +862,51 @@ verify_install() {
     log "Проверено: nginx, TLS обоих доменов, remnanode running, egress=$observed"
 }
 
-install_node() {
+verify_profile() {
+    docker exec -i remnanode xray run -test -format json -c stdin: < "$1" >/dev/null 2>&1 ||
+        die 'установленный Xray не принял JSON; предыдущий профиль сохранён'
+}
+
+save_panel() {
+    local profile=$WORK_DIR/xray-profile.json report=$WORK_DIR/panel-summary.md
+    render_profile > "$profile"
+    render_summary > "$report"
+    verify_profile "$profile"
+    if [[ -s $STATE_DIR/xray-profile.json ]] && ! cmp -s "$profile" "$STATE_DIR/xray-profile.json"; then
+        install -m 600 "$STATE_DIR/xray-profile.json" "$STATE_DIR/xray-profile.previous.json"
+    fi
+    mv -f "$profile" "$STATE_DIR/xray-profile.json"
+    mv -f "$report" "$STATE_DIR/panel-summary.md"
+}
+
+# /etc/os-release sets NAME as well; do not overwrite the panel node name.
+require_platform() (
     local ID='' VERSION_ID=''
-    [[ $EUID -eq 0 ]] || die 'запустите от root'
     # shellcheck source=/dev/null
     . /etc/os-release
     [[ $ID == debian && $VERSION_ID == 13 && $(dpkg --print-architecture) == amd64 ]] || die 'нужен Debian 13 amd64'
+)
+
+open_session() {
+    [[ $EUID -eq 0 ]] || die 'запустите от root'
+    require_platform
     if ! command -v ip >/dev/null || ! command -v ss >/dev/null; then die 'нужен пакет iproute2'; fi
+    [[ -d /run/systemd/system ]] || die 'для управления службами нужен systemd'
     exec 9>/run/remna-install.lock
     flock -n 9 || die 'другой экземпляр установщика уже работает'
-    if [[ -f $STATE_DIR/settings.conf ]]; then load_settings "$STATE_DIR/settings.conf"; fi
+    unset SECRET_KEY
+    export DEBIAN_FRONTEND=noninteractive
+    if [[ -f $STATE_DIR/settings.conf ]]; then
+        load_settings "$STATE_DIR/settings.conf"
+        load_components
+    fi
+    if [[ $MODE != install ]]; then
+        [[ -s $STATE_DIR/settings.conf && -s $STATE_DIR/panel-summary.md && -s $STATE_DIR/xray-profile.json && -s $NODE_DIR/compose.yaml && -s $NODE_DIR/.env ]] ||
+            die 'нужна завершённая установка этим скриптом'
+        validate_settings
+        WORK_DIR=$(mktemp -d "$STATE_DIR/work.XXXXXXXX")
+        return
+    fi
     if ((NON_INTERACTIVE == 0)); then
         log 'Remnawave Node · nginx · Debian 13'
         printf '%s\n' 'Нужны два IPv4 и два домена с A-записями на IP B, без AAAA.' \
@@ -543,17 +916,56 @@ install_node() {
     validate_settings
     check_clean_server
 
-    WORK_DIR=$(mktemp -d)
-    render_all "$WORK_DIR"
-    # Save the identity before mutation so the same command can resume a failed install.
     install -d -m 700 "$STATE_DIR"
-    install -m 600 "$WORK_DIR/settings.conf" "$STATE_DIR/settings.conf"
-    prepare_secret
-    PHASE=packages
-    log 'Установка nginx + stream, Certbot и Docker Compose'
-    export DEBIAN_FRONTEND=noninteractive
-    apt-get update -qq
-    apt-get install -y ca-certificates curl openssl dnsutils nginx libnginx-mod-stream certbot docker.io docker-compose
+    WORK_DIR=$(mktemp -d "$STATE_DIR/work.XXXXXXXX")
+}
+
+install_dependencies() {
+    local -a packages=()
+    if [[ $MODE == install ]]; then
+        packages+=(ca-certificates curl openssl dnsutils nginx libnginx-mod-stream certbot docker.io docker-cli docker-compose)
+    fi
+    if ((OPTIMIZE)); then packages+=(procps util-linux iproute2 logrotate); fi
+    if [[ $MODE == install ]] || ((OPTIMIZE || PSIPHON)); then packages+=(kmod); fi
+    if ((${#packages[@]})); then
+        PHASE=packages
+        log 'Обновление индексов Debian и установка зависимостей'
+        (umask 022; apt-get --error-on=any update -qq)
+        apt_install "${packages[@]}"
+    fi
+}
+
+# Accept the previous generated version on a limits upgrade, never a hand edit.
+protect_config() {
+    local current=$1 candidate=$2 previous=${3:-}
+    if [[ ! -e $current ]] || cmp -s "$current" "$candidate"; then return; fi
+    if [[ -n $previous && -f $previous ]] && cmp -s "$current" "$previous"; then return; fi
+    install -m 600 "$candidate" "$current.new"
+    die "$current изменён вручную. Сравните с $current.new и повторите установку."
+}
+
+prepare_limits() {
+    if ((OPTIMIZE && ! TUNED)); then
+        render_main_nginx tls > "$WORK_DIR/old-nginx.conf"
+        render_compose > "$WORK_DIR/old-compose.yaml"
+        TUNED=1
+    fi
+    render_main_nginx tls > "$WORK_DIR/nginx.conf"
+    render_compose > "$WORK_DIR/compose.yaml"
+    if [[ -s $STATE_DIR/panel-summary.md ]]; then
+        protect_config /etc/nginx/nginx.conf "$WORK_DIR/nginx.conf" "$WORK_DIR/old-nginx.conf"
+        protect_config "$NODE_DIR/compose.yaml" "$WORK_DIR/compose.yaml" "$WORK_DIR/old-compose.yaml"
+    fi
+}
+
+install_core() {
+    prepare_limits
+    render_all "$WORK_DIR"
+    if [[ -s $STATE_DIR/panel-summary.md ]]; then
+        protect_config /etc/nginx/conf.d/remna-node.conf "$WORK_DIR/http.conf"
+        protect_config /etc/nginx/stream-conf.d/remna-node.conf "$WORK_DIR/stream.conf"
+        protect_config "/var/www/$NAME/index.html" "$WORK_DIR/index.html"
+    fi
     docker compose version >/dev/null
     check_dns
 
@@ -568,7 +980,7 @@ install_node() {
     systemctl restart remna-address.service
     systemctl enable --now docker
 
-    PHASE=nginx-http
+    PHASE='nginx-http'
     install -d -m 755 /etc/nginx/stream-conf.d "/var/www/$NAME/.well-known/acme-challenge"
     if [[ ! -f $STATE_DIR/original-nginx.conf ]]; then
         install -m 600 /etc/nginx/nginx.conf "$STATE_DIR/original-nginx.conf"
@@ -601,16 +1013,556 @@ install_node() {
 
     PHASE=remnanode
     install -m 600 "$WORK_DIR/compose.yaml" "$NODE_DIR/compose.yaml"
-    # Do not let an exported SECRET_KEY override the canonical saved dotenv value.
-    unset SECRET_KEY
     compose config --quiet
     compose up -d --wait --wait-timeout 30
+    if ((TUNED)); then : > "$STATE_DIR/limits.enabled"; fi
+}
+
+# An independent optimization run must not replace hand-edited nginx/Compose files.
+enable_limits() {
+    local nginx=/etc/nginx/nginx.conf compose_file=$NODE_DIR/compose.yaml
+    prepare_limits
+    nginx -t -c "$WORK_DIR/nginx.conf"
+    docker compose --project-directory "$NODE_DIR" --env-file "$NODE_DIR/.env" -f "$WORK_DIR/compose.yaml" config --quiet
+    install -m 644 "$WORK_DIR/nginx.conf" "$nginx"
+    install -m 600 "$WORK_DIR/compose.yaml" "$compose_file"
+    systemctl reload nginx
+    compose up -d --wait --wait-timeout 30
+    : > "$STATE_DIR/limits.enabled"
+}
+
+# Keep host knobs separate from Docker's network namespace. Only keys that
+# worked on this kernel are persisted; never reapply unrelated sysctl files.
+managed_dropin() {
+    local src=$1 dest=$2 mode=${3:-644}
+    if [[ -L $dest ]] || { [[ -e $dest ]] && ! grep -Fxq '# Managed by remna-install' "$dest"; }; then
+        die "путь занят чужой конфигурацией: $dest"
+    fi
+    install -D -m "$mode" "$src" "$dest"
+}
+
+socket_limit() {
+    local mb=$1
+    if ((mb <= 1024)); then echo 4194304
+    elif ((mb <= 2048)); then echo 8388608
+    elif ((mb <= 4096)); then echo 16777216
+    elif ((mb <= 8192)); then echo 33554432
+    else echo 67108864
+    fi
+}
+
+reserved_ports() {
+    local current=$1 low=$2 high=$3 port range start end
+    local -a existing
+    IFS=, read -ra existing <<< "$current"
+    for port in "$NODE_PORT" "$WS_PORT" "$TCP_PORT" "$HTTP_PORT" 1080; do
+        if ((port < low || port > high)); then continue; fi
+        for range in "${existing[@]}"; do
+            start=${range%-*}; end=${range#*-}
+            if ((port >= start && port <= end)); then continue 2; fi
+        done
+        current+="${current:+,}$port"
+    done
+    printf '%s\n' "$current"
+}
+
+# Kernel triplets are tab-separated on read; use spaces in the drop-in.
+tune_key() {
+    local key=$1 requested=$2 previous actual pid=$3
+    if ! previous=$(sysctl -n "$key" 2>/dev/null); then warn "ядро не поддерживает $key"; return; fi
+    if [[ ! -f $STATE_DIR/sysctl.before ]] || ! grep -Fq "$key = " "$STATE_DIR/sysctl.before"; then
+        printf '%s = %s\n' "$key" "${previous//$'\t'/ }" >> "$STATE_DIR/sysctl.before"
+    fi
+    if [[ $requested != "${previous//$'\t'/ }" ]]; then
+        sysctl -q -w "$key=$requested" || die "не удалось применить $key"
+    fi
+    actual=$(sysctl -n "$key")
+    actual=${actual//$'\t'/ }
+    if [[ $key == net.ipv4.ip_local_reserved_ports ]]; then
+        # Linux sorts and merges consecutive ranges as it writes the bitmap.
+        [[ -n $actual ]] || die 'не удалось зарезервировать порты'
+    else
+        [[ $actual == "$requested" ]] || die "проверка $key: $actual вместо $requested"
+    fi
+    printf '%s = %s\n' "$key" "$actual" >> "$WORK_DIR/sysctl.conf"
+    case $key in
+        # default_qdisc is registered only in init_net; never write it via nsenter.
+        net.ipv4.tcp_*|net.ipv4.udp_*)
+            previous=$(nsenter -t "$pid" -n sysctl -n "$key")
+            if [[ ${previous//$'\t'/ } != "$actual" ]]; then
+                nsenter -t "$pid" -n sysctl -q -w "$key=$actual"
+                previous=$(nsenter -t "$pid" -n sysctl -n "$key")
+                [[ ${previous//$'\t'/ } == "$actual" ]] || die "RemnaNode: не применён $key"
+            fi ;;
+    esac
+}
+
+tune_network() {
+    local mb=$1 pid limit conntrack current lo hi ports merged module key old min initial ceiling
+    pid=$(node_pid)
+    limit=$(socket_limit "$mb")
+    conntrack=$((mb * 64))
+    if ((conntrack < 65536)); then conntrack=65536; fi
+    if ((conntrack > 1048576)); then conntrack=1048576; fi
+    printf '# Managed by remna-install\n' > "$WORK_DIR/sysctl.conf"
+    printf '# Managed by remna-install\n' > "$WORK_DIR/modules.conf"
+    for module in tcp_bbr sch_fq nf_conntrack; do
+        if modprobe "$module" 2>/dev/null; then printf '%s\n' "$module" >> "$WORK_DIR/modules.conf"; fi
+    done
+    if [[ " $(sysctl -n net.ipv4.tcp_available_congestion_control) " == *' bbr '* ]]; then
+        tune_key net.ipv4.tcp_congestion_control bbr "$pid"
+    else warn 'BBR недоступен, сохраняю штатный TCP-алгоритм'; fi
+    if grep -Fqx sch_fq "$WORK_DIR/modules.conf"; then
+        tune_key net.core.default_qdisc fq "$pid"
+    else warn 'fq недоступен, очередь не изменена'; fi
+    for key in rmem wmem; do
+        # Raise ceilings, not the memory reserved by each new connection.
+        old=$(sysctl -n "net.core.${key}_max")
+        tune_key "net.core.${key}_max" "$((old > limit ? old : limit))" "$pid"
+        read -r min initial ceiling < "/proc/sys/net/ipv4/tcp_$key"
+        tune_key "net.ipv4.tcp_$key" "$min $initial $((ceiling > limit ? ceiling : limit))" "$pid"
+        tune_key "net.ipv4.udp_${key}_min" 16384 "$pid"
+    done
+    if current=$(sysctl -n net.netfilter.nf_conntrack_max 2>/dev/null); then
+        tune_key net.netfilter.nf_conntrack_max "$((current > conntrack ? current : conntrack))" "$pid"
+    else warn 'conntrack недоступен'; fi
+    read -r lo hi < /proc/sys/net/ipv4/ip_local_port_range
+    ports=$(sysctl -n net.ipv4.ip_local_reserved_ports)
+    merged=$(reserved_ports "$ports" "$lo" "$hi")
+    if [[ $merged != "$ports" || -f $STATE_DIR/ports.reserved ]]; then
+        tune_key net.ipv4.ip_local_reserved_ports "$merged" "$pid"
+        ports=$(sysctl -n net.ipv4.ip_local_reserved_ports)
+        [[ $(reserved_ports "$ports" "$lo" "$hi") == "$ports" ]] || die 'не все порты зарезервированы'
+        : > "$STATE_DIR/ports.reserved"
+    fi
+    managed_dropin "$WORK_DIR/modules.conf" /etc/modules-load.d/99-remna-install.conf
+    managed_dropin "$WORK_DIR/sysctl.conf" /etc/sysctl.d/99-remna-install.conf
+    log "Проверены настройки сети хоста и RemnaNode. ОЗУ: $mb МиБ; TCP: $(sysctl -n net.ipv4.tcp_congestion_control)"
+}
+
+# Recalculate the mask at every boot, including after a VPS CPU resize.
+render_rps_helper() {
+    cat <<'RPS'
+#!/bin/bash
+# Managed by remna-install
+set -euo pipefail
+queues=(/sys/class/net/"$1"/queues/rx-*)
+[[ -d ${queues[0]} ]] || exit 1
+cpus=$(nproc)
+if ((cpus <= ${#queues[@]})); then exit 0; fi
+mask=$(awk '/^Cpus_allowed:/ {print $2}' /proc/self/status)
+[[ -n $mask ]] || exit 1
+flows=4096
+while ((flows * ${#queues[@]} > 32768 && flows > 1)); do flows=$((flows / 2)); done
+total=$(sysctl -n net.core.rps_sock_flow_entries)
+if ((total < flows * ${#queues[@]})); then sysctl -q -w "net.core.rps_sock_flow_entries=$((flows * ${#queues[@]}))"; fi
+for q in "${queues[@]}"; do
+    echo "$mask" > "$q/rps_cpus"
+    echo "$flows" > "$q/rps_flow_cnt"
+    [[ $(<"$q/rps_flow_cnt") == "$flows" && $(<"$q/rps_cpus") =~ [1-9a-fA-F] ]] || exit 1
+done
+RPS
+}
+
+tune_receive_queues() {
+    local q unit=remna-rps.service script=/usr/local/libexec/remna-rps
+    local -a queues=(/sys/class/net/"$IFACE"/queues/rx-*)
+    if [[ ! -d ${queues[0]} ]] || (($(nproc) <= ${#queues[@]})); then
+        log 'RPS не требуется: нет дефицита очередей RX'; return
+    fi
+    for q in "${queues[@]}"; do
+        if [[ ! -w $q/rps_cpus || ! -w $q/rps_flow_cnt ]]; then warn 'RPS/RFS недоступны на этом интерфейсе'; return; fi
+    done
+    if [[ ! -f $STATE_DIR/rps.before ]]; then
+        {
+            sysctl net.core.rps_sock_flow_entries
+            for q in "${queues[@]}"; do printf '%s %s %s\n' "$q" "$(<"$q/rps_cpus")" "$(<"$q/rps_flow_cnt")"; done
+        } > "$STATE_DIR/rps.before"
+    fi
+    render_rps_helper > "$WORK_DIR/rps"
+    cat > "$WORK_DIR/$unit" <<EOF
+# Managed by remna-install
+[Unit]
+Description=Receive packet steering on $IFACE
+Wants=network-online.target
+After=network-online.target systemd-sysctl.service
+[Service]
+Type=oneshot
+ExecStart=$script $IFACE
+RemainAfterExit=yes
+[Install]
+WantedBy=multi-user.target
+EOF
+    managed_dropin "$WORK_DIR/rps" "$script" 755
+    managed_dropin "$WORK_DIR/$unit" "/etc/systemd/system/$unit"
+    systemctl daemon-reload
+    systemctl enable "$unit"
+    systemctl restart "$unit"
+    log "RPS/RFS: $IFACE, очередей RX: ${#queues[@]}"
+}
+
+tune_logs() {
+    local runtime_max=$(($1 / 32))
+    if ((runtime_max < 16)); then runtime_max=16; fi
+    if ((runtime_max > 64)); then runtime_max=64; fi
+    cat > "$WORK_DIR/journal.conf" <<EOF
+# Managed by remna-install
+[Journal]
+SystemMaxUse=256M
+SystemMaxFileSize=32M
+RuntimeMaxUse=${runtime_max}M
+MaxRetentionSec=7day
+EOF
+    local target=/etc/systemd/journald.conf.d/60-remna-install.conf
+    if ! cmp -s "$WORK_DIR/journal.conf" "$target"; then
+        managed_dropin "$WORK_DIR/journal.conf" "$target"
+        systemctl restart systemd-journald.service
+    fi
+    # Use Debian's nginx policy and Docker's capped local driver. No competing glob.
+    logrotate -d /etc/logrotate.conf > "$WORK_DIR/rotation.log" 2>&1 || die 'ошибка logrotate, проверьте logrotate -d /etc/logrotate.conf'
+    grep -Fq '/var/log/nginx/error.log' "$WORK_DIR/rotation.log" || die 'нет ротации error.log, проверьте /etc/logrotate.d/nginx'
+    systemctl enable --now logrotate.timer
+    log 'Ротация nginx проверена, journald ограничен. Журналы Docker: 3 × 10 МиБ.'
+}
+
+tune_zram() {
+    local swap
+    if (($1 > 2048)); then warn 'ZRAM пропущен: ОЗУ больше 2 ГиБ'; return; fi
+    swap=$(swapon --noheadings --show=NAME)
+    if [[ -n $swap ]]; then log 'Уже активен swap, не изменяю'; return; fi
+    if [[ ! -f /etc/systemd/zram-generator.conf.d/60-remna-install.conf ]] &&
+        { [[ -e /sys/block/zram0 || -e /etc/systemd/zram-generator.conf ]] || compgen -G '/etc/systemd/zram-generator.conf.d/*.conf' >/dev/null; }; then
+        warn 'ZRAM уже настроен администратором, пропускаю'; return
+    fi
+    cat > "$WORK_DIR/zram.conf" <<'ZRAM'
+# Managed by remna-install
+[zram0]
+host-memory-limit = 2048
+zram-size = min(ram / 2, 1024)
+ZRAM
+    managed_dropin "$WORK_DIR/zram.conf" /etc/systemd/zram-generator.conf.d/60-remna-install.conf
+    apt_install systemd-zram-generator
+    systemctl daemon-reload
+    systemctl start dev-zram0.swap
+    swap=$(swapon --noheadings --show=NAME)
+    swap=${swap//$'\n'/ }
+    [[ " $swap " == *' /dev/zram0 '* ]] || die 'не подтверждена активация ZRAM'
+    log 'ZRAM активен'
+}
+
+optimize_node() {
+    local mb
+    mb=$(awk '/^MemTotal:/ {print int(($2+1023)/1024)}' /proc/meminfo)
+    [[ $mb =~ ^[1-9][0-9]*$ ]] || die 'не удалось определить размер ОЗУ'
+    tune_network "$mb"
+    tune_receive_queues
+    tune_logs "$mb"
+    if ((ZRAM)); then tune_zram "$mb"; fi
+}
+
+# Keep only the CPU level supported by every online vCPU. Linux reports LZCNT
+# as abm and exposes AVX only when the OS can save and restore its state.
+xanmod_isa() {
+    awk '
+        function has(list,    a,n,i) {
+            n=split(list,a," ")
+            for (i=1;i<=n;i++) if (count[a[i]] != cpus) return 0
+            return 1
+        }
+        /^flags[[:space:]]*:/ {
+            cpus++
+            for (i=3;i<=NF;i++) count[$i]++
+        }
+        END {
+            if (!cpus || !has("sse sse2")) exit 1
+            if (!has("cx16 lahf_lm pni popcnt ssse3 sse4_1 sse4_2")) print "x64v1"
+            else if (has("avx avx2 bmi1 bmi2 f16c fma movbe xsave") && (has("abm") || has("lzcnt"))) print "x64v3"
+            else print "x64v2"
+        }
+    ' /proc/cpuinfo
+}
+
+check_dpkg() {
+    local audit
+    audit=$(dpkg --audit)
+    [[ -z $audit ]] || die 'есть незавершённые операции dpkg. Проверьте dpkg --audit; не перезагружайте VPS.'
+}
+
+require_unsigned_boot() {
+    if [[ -d /sys/firmware/efi ]]; then
+        local state
+        state=$(LC_ALL=C mokutil --sb-state) || die 'не удалось определить статус Secure Boot'
+        [[ $state == 'SecureBoot disabled'* ]] || die 'Secure Boot включён или статус неизвестен. XanMod не разрешён.'
+    fi
+}
+
+# GRUB may change its first entry during the kernel post-install hook. Require an
+# actual linux + initrd pair, not a match in a comment or in the recovery title.
+verify_kernel() {
+    local kernel=$1 driver module cfg=/boot/grub/grub.cfg initrd=/boot/initrd.img-$1
+    if ! command -v lsinitramfs >/dev/null || ! command -v modinfo >/dev/null; then
+        die 'для проверки загрузки нужны initramfs-tools-core и kmod. Автоматический reboot отключён.'
+    fi
+    [[ $kernel =~ ^[[:alnum:].+_~-]+$ && -s /boot/vmlinuz-$kernel && -s $initrd && -d /lib/modules/$kernel ]] ||
+        die "нет образа, initramfs или модулей $kernel. Не перезагружайте VPS."
+    lsinitramfs "$initrd" | grep -Ex '(\./)?init' >/dev/null || die "повреждён initramfs $kernel. Не перезагружайте VPS."
+    driver=/sys/class/net/$IFACE/device/driver
+    if [[ -e $driver/module ]]; then driver=$driver/module; fi
+    [[ -e $driver ]] || die "не определён драйвер сети $IFACE"
+    driver=$(readlink -f "$driver")
+    driver=${driver##*/}
+    module=$(modinfo -k "$kernel" -F filename "$driver") || die "нет драйвера $driver для $kernel. Не перезагружайте VPS."
+    [[ $module == '(builtin)' || -s $module ]] || die "нет модуля $driver для $kernel"
+    [[ -s $cfg ]] || die 'нет /boot/grub/grub.cfg, проверьте загрузчик вручную'
+    grub-script-check "$cfg" || die 'не удалось проверить /boot/grub/grub.cfg'
+    awk -v v="$kernel" '
+        function matches(path,name) { sub(/^.*\//,"",path); return path==name v }
+        $1=="menuentry" { image=0; entry=1 }
+        entry && ($1=="linux" || $1=="linuxefi") { image=matches($2,"vmlinuz-") }
+        image && ($1=="initrd" || $1=="initrdefi") {
+            for (i=2;i<=NF;i++) if (matches($i,"initrd.img-")) ok=1
+        }
+        END { exit !ok }
+    ' "$cfg" || die "GRUB не содержит пары ядро/initramfs для $kernel. Не перезагружайте VPS."
+    log "Проверены $kernel, initramfs, драйвер $driver и запись GRUB"
+}
+
+verify_boot() {
+    local kernel running
+    check_dpkg
+    running=$(uname -r)
+    if [[ -e $STATE_DIR/xanmod.pending ]]; then
+        [[ $XANMOD == 1 ]] || die 'установка прервана. Не перезагружайте VPS; проверьте dpkg и повторите --only xanmod.'
+        kernel=$(<"$STATE_DIR/xanmod.pending")
+    elif [[ -s $STATE_DIR/xanmod.kernel ]]; then
+        kernel=$(<"$STATE_DIR/xanmod.kernel")
+    else
+        verify_kernel "$running"
+        return
+    fi
+    [[ $kernel =~ ^[0-9][0-9.]+-x64v[123]-xanmod[0-9]+$ ]] || die 'неизвестная версия сохранённого XanMod'
+    require_unsigned_boot
+    if [[ $running != "$kernel" ]]; then verify_kernel "$kernel"; fi
+    verify_kernel "$running"
+    if [[ $XANMOD == 1 ]]; then
+        mv -f "$STATE_DIR/xanmod.pending" "$STATE_DIR/xanmod.kernel"
+        log "XanMod LTS $kernel установлен. После перезагрузки проверьте выбранное ядро через --check."
+    fi
+}
+
+xanmod_key() {
+    local dir=$1 fingerprint=D38D7D1DA1349567ADED882D86F7D09EE734E623 got
+    local -a fetch=(curl -qfsSL --proto '=https' --proto-redir '=https' --connect-timeout 8 --max-time 30 -o "$dir/key.asc")
+    "${fetch[@]}" https://dl.xanmod.org/archive.key ||
+        "${fetch[@]}" "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x$fingerprint"
+    local -a gpg_cmd=(gpg --batch --no-options --homedir "$dir/gnupg")
+    mkdir -p -- "$dir/gnupg"
+    chmod 700 -- "$dir/gnupg"
+    "${gpg_cmd[@]}" --dearmor --output "$dir/archive.gpg" "$dir/key.asc"
+    # Reject bundles containing any additional primary key.
+    got=$("${gpg_cmd[@]}" --with-colons --show-keys "$dir/archive.gpg" |
+        awk -F: '$1=="pub" {primary=1} $1=="fpr" && primary {print $10; primary=0}')
+    [[ $got == "$fingerprint" ]] || die 'ключ XanMod не соответствует закреплённому отпечатку'
+    printf 'deb [arch=amd64 signed-by=%s/archive.gpg] https://deb.xanmod.org trixie main\n' "$dir" > "$dir/xanmod.list"
+    chmod 644 "$dir/archive.gpg" "$dir/xanmod.list"
+}
+
+xanmod_image() {
+    local name
+    name=$(awk '/^Depends:/ {for(i=2;i<=NF;i++) if($i ~ /^linux-image-/) {sub(/,$/,"",$i); print $i}}')
+    [[ $name =~ ^linux-image-[0-9][0-9.]+-${1}-xanmod[0-9]+$ ]] || die 'неожиданный пакет ядра в индексе XanMod'
+    printf '%s\n' "$name"
+}
+
+xanmod_cleanup() {
+    local rc=$1 dir=$2
+    rm -rf -- "$dir"
+    if ! apt-get --error-on=any update -qq; then
+        warn 'Проверка обычных источников APT не прошла. Перезагрузка запрещена.'
+        if ((rc == 0)); then rc=1; fi
+    fi
+    if ((rc != 0)); then
+        if [[ -e $STATE_DIR/xanmod.pending ]]; then
+            warn 'Ядро могло измениться. Не перезагружайте VPS до проверки /boot и повторного --only xanmod.'
+        else
+            warn 'Перезагрузка отменена; проверьте источники APT и повторите --only xanmod.'
+        fi
+    fi
+    exit "$rc"
+}
+
+install_xanmod() (
+    local dir virt isa meta image kernel version path free running pkg
+    unset APT_CONFIG
+    local -a prerequisites=(gpg kmod)
+    export LC_ALL=C
+    umask 022
+    check_dpkg
+    virt=$(systemd-detect-virt) || die 'XanMod: не удалось подтвердить тип виртуализации VPS'
+    case $virt in
+        kvm|qemu) ;;
+        xen) grep -Eixq 'hvm|pvh' /sys/hypervisor/guest_type || die 'XanMod: нужен Xen HVM/PVH' ;;
+        *) die 'XanMod: требуется KVM/QEMU или Xen HVM/PVH, не общее ядро хоста' ;;
+    esac
+    for pkg in update-grub grub-script-check update-initramfs lsinitramfs; do
+        command -v "$pkg" >/dev/null || die "нет $pkg, требуется установленный GRUB и initramfs-tools"
+    done
+    if [[ -d /sys/firmware/efi ]]; then prerequisites+=(mokutil); fi
+    apt-get --error-on=any update -qq
+    apt_install "${prerequisites[@]}"
+    require_unsigned_boot
+    running=$(uname -r)
+    verify_kernel "$running"
+    isa=$(xanmod_isa) || die 'не удалось определить поддерживаемую сборку x86-64'
+    for path in /boot /var/cache/apt /lib/modules /; do
+        free=$(df -Pm "$path" | awk 'NR==2 {print $4}')
+        [[ $free =~ ^[0-9]+$ ]] || die "не удалось проверить место в $path"
+        if [[ $path == /boot ]]; then
+            ((free >= 256)) || die 'нужно не менее 256 МиБ в /boot'
+        else
+            ((free >= 1536)) || die "нужно не менее 1536 МиБ в $path"
+        fi
+    done
+    meta=linux-xanmod-lts-$isa
+    log "XanMod LTS: $meta. Текущее ядро $running останется в GRUB."
+    # Never enable the source in /etc/apt. Only this process sees the signing
+    # key, package lists and archives. Keep _apt access away from node secrets.
+    dir=$(mktemp -d /var/cache/apt/remna-xanmod.XXXXXXXX)
+    trap 'xanmod_cleanup "$?" "$dir"' EXIT
+    chmod 755 "$dir"
+    id -u _apt >/dev/null 2>&1 || die 'не найден пользователь _apt'
+    mkdir -p "$dir/lists/partial" "$dir/archives/partial"
+    chmod 700 "$dir/lists/partial" "$dir/archives/partial"
+    chown _apt:root "$dir/lists/partial" "$dir/archives/partial"
+    xanmod_key "$dir"
+    local -a opts=(
+        -o "Dir::Etc::sourcelist=$dir/xanmod.list" -o 'Dir::Etc::sourceparts=-'
+        -o "Dir::State::lists=$dir/lists" -o "Dir::Cache::archives=$dir/archives"
+        -o "Dir::Cache::pkgcache=$dir/pkgcache.bin" -o "Dir::Cache::srcpkgcache=$dir/srcpkgcache.bin"
+        -o DPkg::Lock::Timeout=120 -o Acquire::Languages=none
+    )
+    apt-get "${opts[@]}" --error-on=any update -qq
+    version=$(apt-cache "${opts[@]}" policy "$meta" | awk '$1=="Candidate:" {print $2}')
+    [[ $version =~ ^[0-9][a-zA-Z0-9+:~.-]*$ ]] || die 'в Trixie нет LTS для этого CPU'
+    image=$(apt-cache "${opts[@]}" show "$meta=$version" | xanmod_image "$isa")
+    kernel=${image#linux-image-}
+    local -a install_args=("${opts[@]}" -y --no-remove --no-install-recommends)
+    apt-get "${install_args[@]}" --download-only install "$meta=$version"
+    printf '%s\n' "$kernel" > "$STATE_DIR/xanmod.pending"
+    apt-get "${install_args[@]}" --no-download install "$meta=$version"
+    check_dpkg
+    for pkg in "$meta" "$image"; do
+        [[ $(dpkg-query -W -f='${db:Status-Abbrev}' "$pkg") == ii* ]] || die "не подтверждена установка $pkg"
+    done
+)
+
+run_optimization() {
+    if ((TUNED == 0)); then enable_limits; fi
+    optimize_node
+}
+
+# Don't invoke a whole function in an if/|| condition: Bash disables errexit in
+# that entire call tree. Each optional step must stop at its first real error.
+optional_step() {
+    local name=$1 rc
+    shift
+    PHASE=$name
+    log "$name"
+    set +e
+    (set -e; trap - ERR; "$@")
+    rc=$?
+    set -e
+    if ((rc != 0)); then
+        if ((rc >= 128)); then exit "$rc"; fi
+        FAILED+=("$name")
+        warn "Этап $name не пройден (код $rc). Повторите с --only $name."
+    fi
+}
+
+run_components() {
+    if ((WARP)); then optional_step warp install_warp; fi
+    if ((PSIPHON)); then optional_step psiphon install_psiphon; fi
+    if ((OPTIMIZE)); then optional_step optimize run_optimization; fi
+    load_components
     PHASE=verification
     verify_install
-    install -m 600 "$WORK_DIR/xray-profile.json" "$STATE_DIR/xray-profile.json"
-    install -m 600 "$WORK_DIR/panel-summary.md" "$STATE_DIR/panel-summary.md"
-    printf '\nСервер подготовлен. Добавление ноды в панель и проверка VLESS-клиентом — вручную.\n\n'
+    if [[ -n $SOCKS_GATEWAY && $PSIPHON == 0 && $ONLY != warp ]]; then
+        optional_step psiphon verify_psiphon "$SOCKS_GATEWAY"
+        PHASE=verification
+    fi
+    if [[ $MODE == install || ( ${#FAILED[@]} == 0 && ( $ONLY == warp || $ONLY == psiphon ) ) ]]; then
+        save_panel
+    else
+        verify_profile "$STATE_DIR/xray-profile.json"
+    fi
     cat "$STATE_DIR/panel-summary.md"
+    if ((${#FAILED[@]})); then
+        die "Не завершены: ${FAILED[*]}. Параметры ноды сохранены. Ядро и перезагрузка пропущены."
+    fi
+}
+
+finish_install() {
+    local reboot_now=''
+    if [[ -n $ONLY && $ONLY != optimize && $ONLY != xanmod ]]; then return; fi
+    if ((NON_INTERACTIVE)); then XANMOD=${XANMOD:-0}; fi
+    if [[ $XANMOD != 0 ]]; then
+        log "Ядро: $(uname -r). XanMod LTS обновляется отдельно через --only xanmod. Нужен доступ к консоли VPS."
+        choose XANMOD 'Установить XanMod LTS из временного источника APT?' нет
+    fi
+    if ((XANMOD)); then
+        PHASE=xanmod
+        install_xanmod
+    elif ((NON_INTERACTIVE)); then
+        return
+    fi
+    PHASE=boot
+    (verify_boot)
+    if ((NON_INTERACTIVE)); then
+        log 'Автоматическая перезагрузка отключена. После перезагрузки запустите --check.'
+        return
+    fi
+    choose reboot_now 'Перезагрузить VPS сейчас? SSH-соединение прервётся' нет
+    if ((reboot_now)); then
+        log 'После повторного подключения запустите --check.'
+        systemctl reboot
+    else
+        log 'Перезагрузка отложена.'
+    fi
+}
+
+check_node() {
+    PHASE=diagnostics
+    check_dns
+    verify_install
+    verify_profile "$STATE_DIR/xray-profile.json"
+    if [[ -n $SOCKS_GATEWAY ]]; then verify_psiphon "$SOCKS_GATEWAY"; fi
+    # Do not bring up a second tunnel with the live device key: WireGuard roaming
+    # could redirect traffic away from the Xray instance managed by the panel.
+    if [[ -n $WARP_JSON ]]; then log 'WARP: профиль проверен Xray. Проверяйте трафик через правило warp-out в панели.'; fi
+    if [[ -s $STATE_DIR/xanmod.kernel ]]; then
+        local installed
+        installed=$(<"$STATE_DIR/xanmod.kernel")
+        if [[ $(uname -r) != "$installed" ]]; then warn "Установлено ядро $installed, но загружено другое. Проверьте выбор в GRUB."; fi
+    fi
+    if [[ -e $STATE_DIR/xanmod.pending ]]; then die 'установка ядра прервана; проверьте dpkg и повторите --only xanmod'; fi
+    printf 'Ядро: %s | TCP: %s | Очередь: %s\n' "$(uname -r)" "$(< /proc/sys/net/ipv4/tcp_congestion_control)" "$(< /proc/sys/net/core/default_qdisc)"
+    openssl x509 -in "/etc/letsencrypt/live/$WS_DOMAIN/fullchain.pem" -noout -enddate
+    printf 'Для проверки пользовательского трафика подключите VLESS-клиент через панель.\n'
+}
+
+install_node() {
+    open_session
+    if [[ $MODE == check ]]; then check_node; return; fi
+    select_components
+    if [[ $MODE == install ]]; then
+        settings > "$WORK_DIR/settings.conf"
+        mv -f "$WORK_DIR/settings.conf" "$STATE_DIR/settings.conf"
+        prepare_secret
+    fi
+    install_dependencies
+    if [[ $MODE == install ]]; then install_core; fi
+    run_components
+    finish_install
 }
 
 main() {
@@ -624,10 +1576,16 @@ main() {
             [[ ! -e $RENDER_DIR ]] || die '--render требует новую папку, чтобы не перезаписать файлы'
             collect_settings
             validate_settings
+            if [[ -n $SOCKS_GATEWAY ]]; then validate_gateway "$SOCKS_GATEWAY"; fi
+            if [[ -n $WARP_PROFILE ]]; then
+                WORK_DIR=$(mktemp -d)
+                WARP_JSON=$WORK_DIR/warp-out.json
+                warp_outbound "$WARP_PROFILE" > "$WARP_JSON"
+            fi
             render_all "$RENDER_DIR"
             printf 'Только конфиги, без установки: %s\n\n' "$RENDER_DIR"
             cat "$RENDER_DIR/panel-summary.md" ;;
-        install) install_node ;;
+        install|only|check) install_node ;;
     esac
 }
 
