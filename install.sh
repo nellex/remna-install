@@ -7,7 +7,10 @@ umask 077
 readonly STATE_DIR=/opt/remna-install
 readonly NODE_DIR=/opt/remnanode
 readonly WS_PORT=27020 TCP_PORT=27021 HTTP_PORT=18080
+readonly WS_UPSTREAM=/ws WS_TAG=SHARED-WS TCP_TAG=SHARED-TCP
+readonly LOCAL_CONFIG=/etc/remna-xray LOCAL_OUTBOUNDS=90-outbounds-tail.json
 readonly NAME_RULE='Имя ноды: от 1 до 31 символа. Начните со строчной латинской буквы, далее допустимы a-z, 0-9 и дефис.'
+readonly PORT_RULE="Порт API: 1024–65535, кроме $HTTP_PORT, $WS_PORT и $TCP_PORT. Для Psiphon оставьте 1080 свободным."
 readonly NODE_IMAGE=remnawave/node@sha256:3d5fde656a36920f53c5c080f2dc821df8318f453803b07c4e5242752a549d69
 NAME='' MGMT_IP='' CLIENT_IP='' CLIENT_PREFIX='' IFACE='' WS_DOMAIN='' TCP_DOMAIN='' WS_PATH='' NODE_PORT='' EMAIL=''
 SECRET_FILE='' RENDER_DIR='' WORK_DIR='' MODE=install NON_INTERACTIVE=0 PHASE=arguments
@@ -35,21 +38,24 @@ usage() {
   --interface eth0       интерфейс IP A; обычно определяется автоматически
   --ws-domain DOMAIN     домен WebSocket, A-запись на IP B
   --tcp-domain DOMAIN    отдельный домен TCP/TLS, A-запись на IP B
-  --ws-path /PATH        по умолчанию случайный путь, сохраняется между запусками
-  --node-port PORT       API ноды на IP A, по умолчанию 2112
+  --ws-path /PATH        внешний Path хоста WS; случайный по умолчанию, сохраняется
+  --node-port PORT       порт API RemnaNode на IP A (1024–65535), без вопроса; по умолчанию 2112
   --email EMAIL          email Let's Encrypt
   --secret-file PATH     файл с SECRET_KEY из панели (не hex-ключ собственного изготовления)
   --non-interactive      вместо вопросов завершаться при нехватке параметров
   --render DIR           только создать конфиги и таблицу в DIR, без root и сети
+  --profile              вывести общий JSON панели без параметров VPS, root и сети
   --summary              вывести сохранённую таблицу установленной ноды
   --check                диагностика установленной ноды без изменения настроек
+  --check-tcp            проверить TCP на старой или новой ноде без изменений;
+                         ссылку vless:// вводите только в скрытом запросе на VPS
   --help                 эта справка
 
 Дополнения (в автоматическом режиме по умолчанию пропущены):
   --warp                 WireGuard в Xray; регистрация через wgcf означает принятие
                          https://www.cloudflare.com/application/terms/
   --warp-profile FILE    вместо регистрации использовать приватный файл формата wgcf
-                         (также для --render; JSON будет содержать приватный ключ!)
+                         (при --render ключ хранится только в закрытом xray-local/)
   --psiphon              приватный SOCKS5, без HTTP и объёмных тестов скорости
   --psiphon-gateway IP   только --render: внутренний IPv4 шлюза сети RemnaNode
   --optimize             BBR, буферы, очереди, лимиты и ротация журналов
@@ -57,11 +63,17 @@ usage() {
   --xanmod               XanMod LTS последним, без постоянного репозитория APT
   --no-warp, --no-psiphon, --no-optimize, --no-zram, --no-xanmod
                          пропустить этап, уже установленные компоненты не удалять
-  --only ЭТАП            на установленной ноде: warp, psiphon, optimize или xanmod
+  --only ЭТАП            на установленной ноде: profile, logs, warp, psiphon, optimize, xanmod
+                         profile: переход на общий профиль + логи. Пересоздаёт ноду,
+                         меняет проксирование WS; затем назначьте профиль в панели
+                         logs: подключить /var/log/remnanode с ротацией журналов;
+                         изменённый контейнер будет пересоздан с сохранением порта
                          (--only warp принимает те же условия, что --warp)
 
-Профиль: DIRECT по умолчанию. Выбор трафика для warp-out и psiphon-out (TCP)
-настройте в панели. Перезагрузка — только по явному подтверждению в терминале.
+Общий профиль: DIRECT по умолчанию. Укажите внешний Path из таблицы в хосте WS.
+Правила для warp-out и psiphon-out (TCP) задаются в панели. Если выхода на VPS нет,
+трафик по такому правилу блокируется. Каталог xray-local не передавайте в панель.
+Перезагрузка — только по явному подтверждению в терминале.
 
 Только новый Debian 13 amd64 или повторный запуск этой установки.
 Существующие nginx/remnanode без состояния этого установщика не перезаписываются.
@@ -70,7 +82,7 @@ HELP
 }
 
 set_mode() {
-    [[ $MODE == install ]] || die 'выберите один режим: --render, --summary, --check или --only'
+    [[ $MODE == install ]] || die 'выберите один режим: --render, --profile, --summary, --check, --check-tcp или --only'
     MODE=$1
 }
 
@@ -79,7 +91,7 @@ parse_args() {
     while (($#)); do
         case $1 in
             --help|-h) usage; MODE=help; return ;;
-            --summary|--check) set_mode "${1#--}"; shift; continue ;;
+            --summary|--check|--check-tcp|--profile) set_mode "${1#--}"; shift; continue ;;
             --non-interactive) NON_INTERACTIVE=1; shift; continue ;;
             --warp|--no-warp|--psiphon|--no-psiphon|--optimize|--no-optimize|--zram|--no-zram|--xanmod|--no-xanmod)
                 option=${1#--}; enabled=1
@@ -105,9 +117,9 @@ parse_args() {
         esac
         shift 2
     done
-    if [[ $MODE == only || $MODE == check || $MODE == summary ]]; then
+    if [[ $MODE != install && $MODE != render ]]; then
         [[ -z $NAME$MGMT_IP$CLIENT_IP$CLIENT_PREFIX$IFACE$WS_DOMAIN$TCP_DOMAIN$WS_PATH$NODE_PORT$EMAIL$SECRET_FILE ]] ||
-            die 'этот режим использует только сохранённые параметры ноды'
+            die 'этот режим не принимает параметры установки ноды'
         [[ -z $WARP$PSIPHON$OPTIMIZE$XANMOD ]] || die 'не смешивайте режим обслуживания и выбор этапов'
         [[ -z $WARP_PROFILE || $ONLY == warp ]] || die '--warp-profile доступен с --only warp'
         [[ -z $ZRAM || $ONLY == optimize ]] || die '--zram доступен с --only optimize'
@@ -115,7 +127,8 @@ parse_args() {
             WARP=0 PSIPHON=0 OPTIMIZE=0 XANMOD=0
             case $ONLY in
                 warp) WARP=1 ;; psiphon) PSIPHON=1 ;; optimize) OPTIMIZE=1 ;; xanmod) XANMOD=1 ;;
-                *) die '--only: warp, psiphon, optimize или xanmod' ;;
+                logs|profile) ;;
+                *) die '--only: profile, logs, warp, psiphon, optimize или xanmod' ;;
             esac
         fi
     fi
@@ -133,7 +146,6 @@ parse_args() {
         [[ $WARP != 1 || -n $WARP_PROFILE ]] || die 'для --render нужен --warp-profile FILE'
         [[ $PSIPHON != 1 || -n $SOCKS_GATEWAY ]] || die 'для --render нужен --psiphon-gateway IP'
         [[ $PSIPHON != 0 || -z $SOCKS_GATEWAY ]] || die '--no-psiphon несовместим с --psiphon-gateway'
-        [[ -z $SOCKS_GATEWAY || $NODE_PORT != 1080 ]] || die 'порт 1080 уже выделен API ноды'
         TUNED=${OPTIMIZE:-0}
     fi
 }
@@ -194,8 +206,11 @@ select_components() {
     if [[ -n $WARP_JSON ]]; then WARP=${WARP:-0}; fi
     if [[ -n $SOCKS_GATEWAY ]]; then PSIPHON=${PSIPHON:-0}; fi
     choose WARP 'Подключить WARP и принять условия Cloudflare (https://www.cloudflare.com/application/terms/)?' нет
+    if [[ $NODE_PORT == 1080 && -z $PSIPHON ]]; then
+        warn 'Порт 1080 выбран для API RemnaNode, поэтому установка Psiphon недоступна.'
+        PSIPHON=0
+    fi
     choose PSIPHON 'Установить Psiphon (SOCKS5, нужен /dev/net/tun)?' да
-    if ((PSIPHON)) && [[ $NODE_PORT == 1080 ]]; then die 'порт 1080 уже выделен API ноды'; fi
     choose OPTIMIZE 'Оптимизировать сеть, лимиты и журналы?' да
     if ((OPTIMIZE)) && awk '/^MemTotal:/ {exit ($2 > 2097152)}' /proc/meminfo; then
         choose ZRAM 'Включить сжатый swap ZRAM, если нет другого swap?' нет
@@ -209,6 +224,15 @@ select_components() {
 valid_node_name() {
     local LC_ALL=C
     [[ $1 =~ ^[a-z][a-z0-9-]{0,30}$ ]]
+}
+
+valid_node_port() {
+    [[ $NODE_PORT =~ ^[1-9][0-9]{3,4}$ ]] || return 1
+    ((NODE_PORT >= 1024 && NODE_PORT <= 65535)) || return 1
+    case $NODE_PORT in
+        "$HTTP_PORT"|"$WS_PORT"|"$TCP_PORT") return 1 ;;
+        1080) [[ $PSIPHON != 1 && -z $SOCKS_GATEWAY ]] ;;
+    esac
 }
 
 valid_ipv4() {
@@ -271,12 +295,23 @@ collect_settings() {
         IFACE=${IFACE:-eth0}
     fi
     [[ -n $CLIENT_PREFIX ]] || prompt CLIENT_PREFIX 'Префикс IP B по данным провайдера (например 24 или 32)'
+    if [[ -z $NODE_PORT ]]; then
+        while :; do
+            prompt NODE_PORT 'Порт API RemnaNode для подключения панели (IP A)' 2112
+            if ((NON_INTERACTIVE)); then break; fi
+            if ! valid_node_port; then warn "$PORT_RULE"; continue; fi
+            if [[ -n $(ss -H -ltn "sport = :$NODE_PORT") ]]; then
+                warn "TCP-порт $NODE_PORT уже занят. Выберите другой порт."
+                continue
+            fi
+            break
+        done
+    fi
     [[ -n $WS_DOMAIN ]] || prompt WS_DOMAIN 'Домен WebSocket (без https://)'
     [[ -n $TCP_DOMAIN ]] || prompt TCP_DOMAIN 'Домен TCP/TLS (без https://)'
     if [[ -z $WS_PATH ]]; then
         WS_PATH="/$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
     fi
-    NODE_PORT=${NODE_PORT:-2112}
     [[ -n $EMAIL ]] || prompt EMAIL "Email для сертификата Let's Encrypt"
 }
 
@@ -289,9 +324,8 @@ validate_settings() {
     [[ $IFACE =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.:-]{0,14}$ ]] || die 'некорректное имя интерфейса'
     if ! valid_domain "$WS_DOMAIN" || ! valid_domain "$TCP_DOMAIN"; then die 'некорректный домен (только ASCII / punycode, без схемы URL)'; fi
     [[ $WS_DOMAIN != "$TCP_DOMAIN" ]] || die 'для WS и TCP/TLS нужны разные домены'
-    [[ $WS_PATH =~ ^/[a-zA-Z0-9/_-]{1,160}$ ]] || die 'путь WS: / и латинские буквы, цифры, дефис, подчёркивание'
-    if [[ ! $NODE_PORT =~ ^[1-9][0-9]{3,4}$ ]] || ((NODE_PORT < 1024 || NODE_PORT > 65535)); then die 'порт API: 1024–65535'; fi
-    case $NODE_PORT in "$HTTP_PORT"|"$WS_PORT"|"$TCP_PORT") die 'порт API конфликтует с транспортом' ;; esac
+    [[ $WS_PATH =~ ^/[a-zA-Z0-9/_-]{1,160}$ && $WS_PATH != *//* ]] || die 'путь WS: / и латинские буквы, цифры, дефис, подчёркивание, без //'
+    valid_node_port || die "$PORT_RULE"
     [[ $EMAIL == *@*.* && $EMAIL != *[$' \t\r\n']* ]] || die 'некорректный email'
 }
 
@@ -329,6 +363,8 @@ NGINX
 }
 
 render_http() {
+    local upstream=$WS_UPSTREAM
+    if [[ ${1:-} == before-shared ]]; then upstream=''; fi
     cat <<EOF
 server {
     listen $CLIENT_IP:80 default_server;
@@ -354,7 +390,7 @@ server {
     location / { try_files \$uri \$uri/ =404; }
     location = $WS_PATH {
         if (\$http_upgrade !~* "^websocket\$") { return 404; }
-        proxy_pass http://127.0.0.1:$WS_PORT;
+        proxy_pass http://127.0.0.1:$WS_PORT$upstream;
         proxy_http_version 1.1;
         proxy_set_header Host \$host;
         proxy_set_header Upgrade \$http_upgrade;
@@ -393,7 +429,16 @@ EOF
 }
 
 render_compose() {
-    local limits=''
+    local limits='' mount='' confdir=''
+    # The previous layout is used only to identify an unmodified managed file.
+    if [[ ${1:-} != before-shared ]]; then
+        confdir="      XRAY_LOCATION_CONFDIR: $LOCAL_CONFIG
+"
+        mount="    volumes:
+      - ./logs:/var/log/remnanode
+      - ./xray-local:$LOCAL_CONFIG:ro
+"
+    fi
     if ((TUNED)); then
         limits="    ulimits:
       nofile: {soft: 262144, hard: 262144}
@@ -410,13 +455,13 @@ services:
     container_name: remnanode
     restart: unless-stopped
     environment:
-      NODE_PORT: "$NODE_PORT"
+${confdir}      NODE_PORT: "$NODE_PORT"
       SECRET_KEY: "\${SECRET_KEY:?Use the SECRET_KEY supplied by your Remnawave panel}"
     ports:
       - "$MGMT_IP:$NODE_PORT:$NODE_PORT/tcp"
       - "127.0.0.1:$WS_PORT:$WS_PORT/tcp"
       - "127.0.0.1:$TCP_PORT:$TCP_PORT/tcp"
-    networks: [egress]
+${mount}    networks: [egress]
 ${limits}    logging:
       driver: local
       options:
@@ -447,44 +492,54 @@ WantedBy=multi-user.target
 EOF
 }
 
-render_profile() {
-    local extra=''
+# Xray merges the panel config first and then replaces matching outbound tags
+# from XRAY_LOCATION_CONFDIR. A tail file never changes the default outbound.
+render_local_outbounds() {
+    local sep=''
+    printf '{"outbounds":['
     if [[ -n $WARP_JSON ]]; then
         [[ -s $WARP_JSON ]] || die 'нет проверенного профиля WARP'
-        extra=",
-    $(<"$WARP_JSON")"
+        cat -- "$WARP_JSON"
+        sep=,
     fi
     if [[ -n $SOCKS_GATEWAY ]]; then
         validate_gateway "$SOCKS_GATEWAY"
-        extra+=",
-    {\"tag\": \"psiphon-out\", \"protocol\": \"socks\", \"settings\": {\"address\": \"$SOCKS_GATEWAY\", \"port\": 1080}}"
+        printf '%s{"tag":"psiphon-out","protocol":"socks","settings":{"address":"%s","port":1080}}' "$sep" "$SOCKS_GATEWAY"
     fi
+    printf ']}\n'
+}
+
+# Keep the panel profile identical on every VPS. An unavailable optional route
+# must block explicitly selected traffic instead of falling back to DIRECT.
+render_profile() {
     cat <<EOF
 {
   "log": {"loglevel": "warning"},
   "inbounds": [
     {
-      "tag": "${NAME^^}-WS-TLS", "listen": "0.0.0.0", "port": $WS_PORT, "protocol": "vless",
+      "tag": "$WS_TAG", "listen": "0.0.0.0", "port": $WS_PORT, "protocol": "vless",
       "settings": {"clients": [], "decryption": "none"},
       "streamSettings": {
-        "network": "ws", "security": "none", "wsSettings": {"path": "$WS_PATH"},
+        "network": "ws", "security": "none", "wsSettings": {"path": "$WS_UPSTREAM"},
         "sockopt": {"tcpNoDelay": true, "tcpKeepAliveIdle": 60, "tcpKeepAliveInterval": 15}
       },
       "sniffing": {"enabled": true, "destOverride": ["http", "tls", "quic"], "routeOnly": true}
     },
     {
-      "tag": "${NAME^^}-TCP-TLS", "listen": "0.0.0.0", "port": $TCP_PORT, "protocol": "vless",
+      "tag": "$TCP_TAG", "listen": "0.0.0.0", "port": $TCP_PORT, "protocol": "vless",
       "settings": {"clients": [], "decryption": "none"},
       "streamSettings": {
-        "network": "raw", "security": "none",
-        "sockopt": {"tcpNoDelay": true, "tcpKeepAliveIdle": 60, "tcpKeepAliveInterval": 15}
+        "network": "tcp", "security": "none",
+        "sockopt": {"tcpKeepAliveIdle": 60, "tcpKeepAliveInterval": 15}
       },
       "sniffing": {"enabled": true, "destOverride": ["http", "tls", "quic"], "routeOnly": true}
     }
   ],
   "outbounds": [
     {"tag": "DIRECT", "protocol": "freedom", "settings": {"domainStrategy": "UseIPv4"}},
-    {"tag": "BLOCK", "protocol": "blackhole", "settings": {}}$extra
+    {"tag": "BLOCK", "protocol": "blackhole"},
+    {"tag": "warp-out", "protocol": "blackhole"},
+    {"tag": "psiphon-out", "protocol": "blackhole"}
   ],
   "routing": {
     "domainStrategy": "AsIs",
@@ -504,12 +559,12 @@ render_summary() {
 ## Параметры для Remnawave
 
 Нода: $NAME  |  Address: $MGMT_IP  |  Node port: $NODE_PORT
-Профиль: $STATE_DIR/xray-profile.json
+Общий профиль панели: $STATE_DIR/xray-profile.json (один для всех нод)
 SECRET_KEY хранится в $NODE_DIR/.env и в отчёт не выводится.
 
 | Параметр | WebSocket | TCP/TLS |
 |---|---|---|
-| Inbound | ${NAME^^}-WS-TLS | ${NAME^^}-TCP-TLS |
+| Inbound | $WS_TAG | $TCP_TAG |
 | Address | $WS_DOMAIN | $TCP_DOMAIN |
 | Port | 443 | 443 |
 | Security | TLS | TLS |
@@ -526,20 +581,17 @@ TLS завершается в nginx. В профиле Xray оба inbound им�
 порты $WS_PORT/$TCP_PORT и listen=0.0.0.0 ВНУТРИ контейнера.
 Снаружи эти порты опубликованы только на 127.0.0.1.
 
-Осталось вручную: импортировать профиль, создать ноду, выбрать её inbound,
-создать два хоста по таблице и проверить соединение клиентом.
-До этого пользовательский трафик и связь с панелью не подтверждены.
+Один раз создайте Config Profile из --profile. Выберите его и оба inbound на ноде.
+Привяжите два хоста к этой ноде и соответствующим inbound. Для WS обязательно
+заполните Path из таблицы: nginx заменит его на внутренний $WS_UPSTREAM. В обоих хостах
+укажите TLS и SNI. Проверьте подключение клиентом после обновления подписки.
+
+По умолчанию — DIRECT (IP A). Правила для дополнительных выходов добавляйте
+перед последним DIRECT. Без локального выхода его тег блокирует трафик.
 EOF
-    printf 'Повтор этапа: --only warp|psiphon|optimize|xanmod. После перезагрузки: --check.\n'
-    if [[ -n $WARP_JSON || -n $SOCKS_GATEWAY ]]; then
-        printf '\nВыход по умолчанию — DIRECT (IP A). В панели добавьте нужные правила перед последним DIRECT.\n'
-        if [[ -n $WARP_JSON ]]; then
-            printf 'warp-out: WireGuard в Xray. JSON содержит приватный ключ: передавайте только в свою панель.\n'
-        fi
-        if [[ -n $SOCKS_GATEWAY ]]; then
-            printf 'psiphon-out: SOCKS5 %s:1080, правила только для TCP, без UDP.\n' "$SOCKS_GATEWAY"
-        fi
-    fi
+    if [[ -n $WARP_JSON ]]; then printf 'warp-out: WireGuard, приватный ключ хранится только на VPS.\n'; fi
+    if [[ -n $SOCKS_GATEWAY ]]; then printf 'psiphon-out: SOCKS5 %s:1080, правила только для TCP.\n' "$SOCKS_GATEWAY"; fi
+    printf 'Повтор этапа: --only profile|logs|warp|psiphon|optimize|xanmod. После применения в панели: --check.\n'
 }
 
 render_site() {
@@ -580,6 +632,8 @@ render_all() {
         render_main_nginx tls > "$target/nginx.conf"
         render_compose > "$target/compose.yaml"
         render_profile > "$target/xray-profile.json"
+        mkdir -p "$target/xray-local"
+        render_local_outbounds > "$target/xray-local/$LOCAL_OUTBOUNDS"
         render_summary > "$target/panel-summary.md"
         settings > "$target/settings.conf"
     fi
@@ -710,11 +764,14 @@ warp_outbound() {
     if [[ $peer != *:* || ! $port =~ ^[1-9][0-9]{0,4}$ ]] || ((port > 65535)); then die 'некорректный порт WARP'; fi
     if [[ $host =~ ^[0-9.]+$ ]]; then valid_ipv4 "$host" || die 'некорректный IPv4 WARP'
     else valid_domain "$host" || die 'ожидается домен WARP или IPv4'; fi
+    # The egress bridge has only IPv4. Restrict peer DNS, not the inner tunnel.
     cat <<EOF
-{"tag": "warp-out", "protocol": "wireguard", "settings": {
+{"tag": "warp-out", "protocol": "wireguard",
+    "streamSettings": {"sockopt": {"domainStrategy": "ForceIPv4"}},
+    "settings": {
       "noKernelTun": true, "mtu": 1280, "secretKey": "$private",
       "address": ["$v4"$v6],
-      "peers": [{"publicKey": "$public", "endpoint": "$peer", "keepAlive": 25}]
+      "peers": [{"publicKey": "$public", "endpoint": "$host:${2:-$port}", "keepAlive": 25}]
     }}
 EOF
 }
@@ -740,23 +797,42 @@ socks_fetch() {
 }
 
 verify_warp() (
-    local cid='' port probe=$WORK_DIR/warp-probe.json
+    local cid='' port probe=$WORK_DIR/warp-probe.json trace rc udp
+    local -a attempts=('')
+    # Cloudflare's documented WireGuard fallback ports. Never rewrite a supplied profile.
+    if [[ -z $WARP_PROFILE && -n ${2:-} ]] && grep -Eq '^Endpoint[[:space:]]*=.*:2408[[:space:]]*$' "$2"; then
+        attempts+=(500 1701 4500)
+    fi
     port=$(shuf -i 32768-60999 -n 1)
     [[ $port != "$NODE_PORT" ]] || port=31000
-    cat > "$probe" <<EOF
+    trap 'if [[ -n $cid ]]; then docker rm -f "$cid" >/dev/null; fi' EXIT
+    for udp in "${attempts[@]}"; do
+        if [[ -n $udp ]]; then
+            log "WARP: проверка резервного порта UDP $udp"
+            warp_outbound "$2" "$udp" > "$1"
+        fi
+        cat > "$probe" <<EOF
 {"log":{"loglevel":"none"},
  "inbounds":[{"listen":"127.0.0.1","port":$port,"protocol":"socks","settings":{"auth":"noauth"}}],
  "outbounds":[$(<"$1")]}
 EOF
-    # The disposable Xray shares only the node's network, never its credentials.
-    trap 'if [[ -n $cid ]]; then docker rm -f "$cid" >/dev/null; fi' EXIT
-    cid=$(docker run --rm -d --pull never --network container:remnanode --cap-drop ALL --read-only --log-driver none \
-        --mount "type=bind,src=$probe,dst=/probe.json,readonly" --entrypoint /usr/bin/timeout \
-        "$NODE_IMAGE" 45 /usr/local/bin/xray run -c /probe.json)
-    wait_listener "$port" 8 || die 'не запустилась изолированная проверка WARP'
-    socks_fetch "127.0.0.1:$port" https://www.cloudflare.com/cdn-cgi/trace | grep -Ex 'warp=(on|plus)' >/dev/null ||
-        die 'Cloudflare не подтвердил WARP через Xray; проверьте доступность UDP на VPS'
-    log 'WARP: выход через WireGuard проверен из сети ноды'
+        # The disposable Xray shares only the node's network, never its credentials.
+        cid=$(docker run --rm -d --pull never --network container:remnanode --cap-drop ALL --read-only --log-driver none \
+            --mount "type=bind,src=$probe,dst=/probe.json,readonly" --entrypoint /usr/bin/timeout \
+            "$NODE_IMAGE" 45 /usr/local/bin/xray run -c /probe.json)
+        wait_listener "$port" 8 || die 'не запустилась изолированная проверка WARP'
+        if trace=$(socks_fetch "127.0.0.1:$port" https://www.cloudflare.com/cdn-cgi/trace); then
+            grep -Exq 'warp=(on|plus)' <<< "$trace" || die 'Cloudflare ответил, но не подтвердил WARP через Xray'
+            log 'WARP: выход через WireGuard проверен из сети ноды'
+            return 0
+        else
+            rc=$?
+        fi
+        ((rc == 28)) || die "ошибка curl $rc при проверке WARP через Xray"
+        docker rm -f "$cid" >/dev/null
+        cid=''
+    done
+    die 'Тайм-аут WARP через Xray. Проверьте DNS и исходящий UDP на VPS. Непроверенный профиль не активирован.'
 )
 
 install_warp() {
@@ -787,7 +863,7 @@ install_warp() {
         log 'Указанный профиль WARP уже используется.'
         return
     fi
-    verify_warp "$candidate"
+    verify_warp "$candidate" "$profile"
     mv -f -- "$candidate" "$STATE_DIR/warp-out.json"
 }
 
@@ -880,19 +956,37 @@ verify_install() {
     timeout 10 openssl s_client -connect "$CLIENT_IP:443" -servername "$TCP_DOMAIN" \
         -verify_hostname "$TCP_DOMAIN" -verify_return_error -CApath /etc/ssl/certs -brief \
         </dev/null > "$WORK_DIR/tcp-tls.log" 2>&1 || die 'проверка сертификата TCP/TLS не прошла'
-    log "Проверено: nginx, TLS обоих доменов, remnanode running, egress=$observed"
+    log "Проверено: nginx, TLS обоих доменов, API RemnaNode на порту $NODE_PORT, egress=$observed"
 }
 
 verify_profile() {
-    docker exec -i remnanode xray run -test -format json -c stdin: < "$1" >/dev/null 2>&1 ||
-        die 'установленный Xray не принял JSON; предыдущий профиль сохранён'
+    local -a config=(-c stdin:)
+    if [[ -n ${2:-} ]]; then config+=(-confdir "$2"); fi
+    docker exec -i remnanode xray run -test -format json "${config[@]}" < "$1" >/dev/null 2>&1 ||
+        die 'Xray не принял профиль с локальными выходами. Проверьте конфигурацию ноды.'
 }
+
+# Stage inside the mounted directory. Xray scans only its top level, so a failed
+# validation never publishes a partial config or replaces the active exits.
+sync_local_outbounds() (
+    local dir=$NODE_DIR/xray-local stage
+    stage=$(mktemp -d "$dir/.check.XXXXXXXX")
+    trap 'rm -rf -- "$stage"' EXIT
+    render_local_outbounds > "$stage/$LOCAL_OUTBOUNDS"
+    if cmp -s "$stage/$LOCAL_OUTBOUNDS" "$dir/$LOCAL_OUTBOUNDS"; then
+        verify_profile "$1"
+        return
+    fi
+    verify_profile "$1" "$LOCAL_CONFIG/${stage##*/}"
+    mv -f "$stage/$LOCAL_OUTBOUNDS" "$dir/$LOCAL_OUTBOUNDS"
+    log 'Локальные выходы сохранены на VPS. Для их применения перезапустите Xray из панели.'
+)
 
 save_panel() {
     local profile=$WORK_DIR/xray-profile.json report=$WORK_DIR/panel-summary.md
     render_profile > "$profile"
     render_summary > "$report"
-    verify_profile "$profile"
+    sync_local_outbounds "$profile"
     if [[ -s $STATE_DIR/xray-profile.json ]] && ! cmp -s "$profile" "$STATE_DIR/xray-profile.json"; then
         install -m 600 "$STATE_DIR/xray-profile.json" "$STATE_DIR/xray-profile.previous.json"
     fi
@@ -925,6 +1019,7 @@ open_session() {
         [[ -s $STATE_DIR/settings.conf && -s $STATE_DIR/panel-summary.md && -s $STATE_DIR/xray-profile.json && -s $NODE_DIR/compose.yaml && -s $NODE_DIR/.env ]] ||
             die 'нужна завершённая установка этим скриптом'
         validate_settings
+        if [[ $MODE == check-tcp ]]; then return; fi
         WORK_DIR=$(mktemp -d "$STATE_DIR/work.XXXXXXXX")
         return
     fi
@@ -946,7 +1041,10 @@ install_dependencies() {
     if [[ $MODE == install ]]; then
         packages+=(ca-certificates curl openssl dnsutils nginx libnginx-mod-stream certbot docker.io docker-cli docker-compose)
     fi
-    if ((OPTIMIZE)); then packages+=(procps util-linux iproute2 logrotate); fi
+    if ((OPTIMIZE)); then packages+=(procps util-linux iproute2); fi
+    if [[ $MODE == install ]] || { [[ $ONLY == logs || $ONLY == profile || $ONLY == optimize ]] && ! command -v logrotate >/dev/null; }; then
+        packages+=(logrotate)
+    fi
     if [[ $MODE == install ]] || ((OPTIMIZE || PSIPHON)); then packages+=(kmod); fi
     if ((${#packages[@]})); then
         PHASE=packages
@@ -965,17 +1063,124 @@ protect_config() {
     die "$current изменён вручную. Сравните с $current.new и повторите установку."
 }
 
+prepare_compose() {
+    local before=$1 current=$NODE_DIR/compose.yaml candidate=$WORK_DIR/compose.yaml previous=$WORK_DIR/old-compose.yaml
+    render_compose > "$candidate"
+    if [[ ! -e $current ]] || cmp -s "$current" "$candidate"; then return; fi
+    if ((before != TUNED)); then
+        TUNED=$before render_compose > "$previous"
+        if cmp -s "$current" "$previous"; then return; fi
+    fi
+    TUNED=$before render_compose before-shared > "$previous"
+    protect_config "$current" "$candidate" "$previous"
+}
+
 prepare_limits() {
+    local before=$TUNED
     if ((OPTIMIZE && ! TUNED)); then
         render_main_nginx tls > "$WORK_DIR/old-nginx.conf"
-        render_compose > "$WORK_DIR/old-compose.yaml"
         TUNED=1
     fi
     render_main_nginx tls > "$WORK_DIR/nginx.conf"
-    render_compose > "$WORK_DIR/compose.yaml"
+    prepare_compose "$before"
     if [[ -s $STATE_DIR/panel-summary.md ]]; then
         protect_config /etc/nginx/nginx.conf "$WORK_DIR/nginx.conf" "$WORK_DIR/old-nginx.conf"
-        protect_config "$NODE_DIR/compose.yaml" "$WORK_DIR/compose.yaml" "$WORK_DIR/old-compose.yaml"
+    fi
+}
+
+# A panel profile can request file logging even when the local profile uses stderr.
+# Give Xray its own private, rotated directory, not access to the host's /var/log.
+prepare_node_logs() {
+    local policy=$WORK_DIR/remna-node-logs
+    [[ ! -L $NODE_DIR/logs ]] || die 'каталог логов ноды не должен быть символической ссылкой'
+    install -d -m 700 "$NODE_DIR/logs"
+    cat > "$policy" <<EOF
+# Managed by remna-install
+$NODE_DIR/logs/*.log {
+    daily
+    maxsize 10M
+    rotate 3
+    compress
+    missingok
+    notifempty
+    copytruncate
+}
+EOF
+    logrotate -d "$policy" > "$WORK_DIR/logrotate-check" 2>&1 || die 'ошибка проверки ротации журналов Xray'
+    managed_dropin "$policy" /etc/logrotate.d/remna-node-logs
+    systemctl enable --now logrotate.timer
+}
+
+check_node_logs() {
+    local source
+    source=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/var/log/remnanode"}}{{.Source}}{{end}}{{end}}' remnanode)
+    [[ $source == "$NODE_DIR/logs" ]] || die 'нет постоянного каталога /var/log/remnanode. Запустите --only logs.'
+    docker exec remnanode sh -ec '
+        cd /var/log/remnanode
+        test -w .
+        for file in access.log error.log; do
+            if [ -e "$file" ]; then test -f "$file" && test -w "$file" || exit 1; fi
+        done
+    ' || die 'Xray не может писать в /var/log/remnanode. Проверьте права на каталог и файлы.'
+}
+
+deploy_node() {
+    local file=$NODE_DIR/compose.yaml candidate=$WORK_DIR/compose.yaml
+    docker compose --project-directory "$NODE_DIR" --env-file "$NODE_DIR/.env" -f "$candidate" config --quiet
+    [[ ! -L $NODE_DIR/xray-local ]] || die 'каталог выходов не должен быть символической ссылкой'
+    install -d -m 700 "$NODE_DIR/xray-local"
+    prepare_node_logs
+    if ! cmp -s "$file" "$candidate"; then
+        if [[ -s $file ]]; then install -m 600 "$file" "$STATE_DIR/compose.previous.yaml"; fi
+        install -m 600 "$candidate" "$file"
+    fi
+    compose up -d --no-deps --wait --wait-timeout 30 remnanode
+    if ((TUNED)); then : > "$STATE_DIR/limits.enabled"; fi
+    check_node_logs
+    docker exec remnanode sh -ec 'test "$XRAY_LOCATION_CONFDIR" = "$1" && test -d "$1"' _ "$LOCAL_CONFIG" ||
+        die 'каталог локальных выходов недоступен в RemnaNode'
+}
+
+migrate_http() {
+    local current=/etc/nginx/conf.d/remna-node.conf backup=$STATE_DIR/http.previous.conf
+    if cmp -s "$current" "$WORK_DIR/http.conf"; then return; fi
+    install -m 600 "$current" "$backup"
+    install -m 644 "$WORK_DIR/http.conf" "$current"
+    if ! nginx -t || ! systemctl reload nginx; then
+        install -m 644 "$backup" "$current"
+        die 'не удалось применить новый маршрут WS. Восстановлен предыдущий конфиг nginx.'
+    fi
+}
+
+upgrade_node() {
+    local current=/etc/nginx/conf.d/remna-node.conf
+    PHASE=$ONLY
+    prepare_compose "$TUNED"
+    if [[ $ONLY == profile ]]; then
+        [[ -s $current ]] || die 'не найден конфиг nginx этой ноды'
+        render_http > "$WORK_DIR/http.conf"
+        render_http before-shared > "$WORK_DIR/old-http.conf"
+        protect_config "$current" "$WORK_DIR/http.conf" "$WORK_DIR/old-http.conf"
+        nginx -t
+        if ! cmp -s "$current" "$WORK_DIR/http.conf" && ((NON_INTERACTIVE == 0)); then
+            local confirmed=''
+            warn 'Сначала создайте общий профиль в панели через --profile. При переходе RemnaNode перезапустится.'
+            warn 'WS прервётся до выбора общего профиля и обновления привязки хостов. Внешний Path сохранится.'
+            choose confirmed 'Перейти на общий профиль сейчас?' нет
+            if ((confirmed == 0)); then log 'Переход отменён.'; return; fi
+        fi
+    fi
+    install_dependencies
+    PHASE=$ONLY
+    deploy_node
+    wait_listener "$NODE_PORT" 30 || die 'API RemnaNode не открыл порт. Проверьте docker logs remnanode.'
+    log "Каталог /var/log/remnanode доступен в контейнере. На VPS: $NODE_DIR/logs. Порт API: $NODE_PORT."
+    if [[ $ONLY == profile ]]; then
+        migrate_http
+        save_panel
+        cat "$STATE_DIR/panel-summary.md"
+    else
+        printf 'Примените профиль заново в панели, затем запустите --check для проверки процесса Xray.\n'
     fi
 }
 
@@ -1033,23 +1238,16 @@ install_core() {
     systemctl enable --now certbot.timer
 
     PHASE=remnanode
-    install -m 600 "$WORK_DIR/compose.yaml" "$NODE_DIR/compose.yaml"
-    compose config --quiet
-    compose up -d --wait --wait-timeout 30
-    if ((TUNED)); then : > "$STATE_DIR/limits.enabled"; fi
+    deploy_node
 }
 
 # An independent optimization run must not replace hand-edited nginx/Compose files.
 enable_limits() {
-    local nginx=/etc/nginx/nginx.conf compose_file=$NODE_DIR/compose.yaml
     prepare_limits
     nginx -t -c "$WORK_DIR/nginx.conf"
-    docker compose --project-directory "$NODE_DIR" --env-file "$NODE_DIR/.env" -f "$WORK_DIR/compose.yaml" config --quiet
-    install -m 644 "$WORK_DIR/nginx.conf" "$nginx"
-    install -m 600 "$WORK_DIR/compose.yaml" "$compose_file"
+    deploy_node
+    install -m 644 "$WORK_DIR/nginx.conf" /etc/nginx/nginx.conf
     systemctl reload nginx
-    compose up -d --wait --wait-timeout 30
-    : > "$STATE_DIR/limits.enabled"
 }
 
 # Keep host knobs separate from Docker's network namespace. Only keys that
@@ -1242,7 +1440,6 @@ EOF
     # Use Debian's nginx policy and Docker's capped local driver. No competing glob.
     logrotate -d /etc/logrotate.conf > "$WORK_DIR/rotation.log" 2>&1 || die 'ошибка logrotate, проверьте logrotate -d /etc/logrotate.conf'
     grep -Fq '/var/log/nginx/error.log' "$WORK_DIR/rotation.log" || die 'нет ротации error.log, проверьте /etc/logrotate.d/nginx'
-    systemctl enable --now logrotate.timer
     log 'Ротация nginx проверена, journald ограничен. Журналы Docker: 3 × 10 МиБ.'
 }
 
@@ -1551,8 +1748,117 @@ finish_install() {
     fi
 }
 
+check_xray_process() {
+    local state
+    state=$(docker exec remnanode /command/s6-svstat -o up,exitcode /run/service/xray)
+    if [[ $state != 'true '* ]]; then
+        die "Xray не запущен (s6: $state). Примените профиль в панели и проверьте последнюю ошибку ноды."
+    fi
+    log 'Процесс Xray запущен'
+}
+
+# Use the host network, like a client connecting to IP B. Never send the UUID
+# to an address from the supplied URL or put it in argv, files or diagnostics.
+check_tcp() {
+    PHASE=tcp
+    check_xray_process
+    local mapped records
+    mapped=$(docker port remnanode "$TCP_PORT/tcp")
+    [[ $mapped == "127.0.0.1:$TCP_PORT" ]] || die "ожидалась публикация TCP на 127.0.0.1:$TCP_PORT"
+    wait_listener "$TCP_PORT" 3 || die "нет слушателя Xray на $TCP_PORT. Выберите TCP inbound на ноде и примените профиль."
+    log "Xray слушает TCP $TCP_PORT, порт опубликован только на localhost"
+    records=$(dig +time=3 +tries=1 +short "$TCP_DOMAIN" A | awk '/^[0-9.]+$/')
+    [[ $records == "$CLIENT_IP" ]] || die 'A-запись TCP-домена не совпадает с IP B'
+    records=$(dig +time=3 +tries=1 +short "$TCP_DOMAIN" AAAA)
+    [[ $records != *:* ]] || die 'обнаружена AAAA-запись TCP-домена, а nginx слушает только IPv4'
+    log 'DNS TCP: IP B, без AAAA'
+    python3 -I - "$CLIENT_IP" "$TCP_DOMAIN" "$TCP_PORT" "$NON_INTERACTIVE" <<'PY'
+import getpass, socket, ssl, struct, sys, uuid, warnings
+from urllib.parse import parse_qs, urlsplit
+
+ip, domain, backend, unattended = sys.argv[1:]
+domain = domain.lower()
+context = ssl.create_default_context()
+
+def connect_tls():
+    return context.wrap_socket(socket.create_connection((ip, 443), timeout=8), server_hostname=domain)
+
+try:
+    with connect_tls() as conn:
+        print(f'TLS: {conn.version()}, сертификат и SNI подтверждены. Это ещё не проверка VLESS.', flush=True)
+except OSError:
+    sys.exit('Ошибка TLS. Проверьте сертификат TCP-домена и доступность nginx на IP B:443.')
+
+if unattended == '1':
+    sys.exit(0)
+warnings.simplefilter('error', getpass.GetPassWarning)
+try:
+    link = getpass.getpass('Ссылка vless:// TCP из подписки (скрыто; Enter — пропустить): ').strip()
+except (EOFError, getpass.GetPassWarning):
+    sys.exit('Нет защищённого терминала. Для проверки без ссылки укажите --non-interactive.')
+if not link:
+    print('Проверка VLESS пропущена.')
+    sys.exit(0)
+try:
+    url = urlsplit(link)
+    user = uuid.UUID(url.username or '')
+    port = url.port
+    args = parse_qs(url.query, keep_blank_values=True, max_num_fields=64)
+except ValueError:
+    sys.exit('Некорректная TCP-ссылка или UUID.')
+if url.scheme != 'vless' or url.hostname not in (domain, ip) or port != 443:
+    sys.exit('Нужна VLESS-ссылка TCP-хоста этой ноды на порту 443, не WS.')
+if args.get('type', ['tcp']) not in (['tcp'], ['raw']) or args.get('headerType', ['none']) not in ([''], ['none']):
+    sys.exit('Нужен транспорт TCP (raw), без HTTP-заголовка.')
+if args.get('security') != ['tls'] or [v.lower() for v in args.get('sni', [url.hostname])] != [domain]:
+    sys.exit('Задайте TLS и SNI TCP-домена: без него nginx направит соединение на сайт, а не в TCP inbound.')
+if args.get('allowInsecure', ['0']) not in (['0'], ['false']):
+    sys.exit('Отключите Allow insecure. Сертификат TCP-домена должен проверяться.')
+if args.get('flow', ['']) != [''] or args.get('encryption', ['none']) != ['none']:
+    sys.exit('Оставьте Flow пустым, без Vision, encryption=none. TLS завершается в nginx.')
+print('Базовые параметры ссылки совпадают. Проверяю передачу данных через VLESS.', flush=True)
+
+# VLESS v0, no flow, TCP to an HTTP endpoint. Only the local Xray sees the ID.
+target = b'www.cloudflare.com'
+request = (b'\0' + user.bytes + b'\0\1' + struct.pack('!HBB', 80, 2, len(target)) + target +
+           b'HEAD / HTTP/1.1\r\nHost: ' + target + b'\r\nConnection: close\r\n\r\n')
+
+def probe(via_tls):
+    try:
+        with (connect_tls() if via_tls else socket.create_connection(('127.0.0.1', int(backend)), timeout=8)) as sock:
+            sock.sendall(request)
+            with sock.makefile('rb') as reply:
+                prefix = reply.read(2)
+                if prefix == b'HT':
+                    return 'http'
+                if len(prefix) != 2 or prefix[0] != 0:
+                    return 'no-vless'
+                reply.read(prefix[1])
+                return 'ok' if reply.read(5) == b'HTTP/' else 'no-http'
+    except OSError:
+        return 'no-response'
+
+result = probe(True)
+if result == 'ok':
+    print('VLESS TCP через IP B:443 и nginx передал HTTP-ответ. Если клиент не работает, проверьте подписку, Mux и сеть клиента.')
+elif result == 'http':
+    sys.exit('Вместо VLESS ответил HTTP-сервер. Проверьте map по SNI в nginx stream.')
+elif result == 'no-http':
+    sys.exit('Есть заголовок VLESS, но нет HTTP-ответа. Проверьте маршрутизацию и исходящий HTTP.')
+elif probe(False) == 'ok':
+    sys.exit('VLESS напрямую на localhost работает, через TLS нет. Проверьте map TCP-домена в nginx stream.')
+else:
+    sys.exit('Нет ответа VLESS даже напрямую. Проверьте доступ пользователя к TCP inbound в скваде, UUID, маршрутизацию и исходящий HTTP.')
+PY
+}
+
 check_node() {
     PHASE=diagnostics
+    check_xray_process
+    if [[ -d $NODE_DIR/xray-local ]]; then check_node_logs; fi
+    wait_listener "$WS_PORT" 3 || die "Xray не слушает WS $WS_PORT. Проверьте выбранные inbound."
+    wait_listener "$TCP_PORT" 3 || die "Xray не слушает TCP $TCP_PORT. Проверьте выбранные inbound."
+    log "Xray слушает оба порта: WS $WS_PORT и TCP $TCP_PORT"
     check_dns
     verify_install
     verify_profile "$STATE_DIR/xray-profile.json"
@@ -1574,6 +1880,13 @@ check_node() {
 install_node() {
     open_session
     if [[ $MODE == check ]]; then check_node; return; fi
+    if [[ $MODE == check-tcp ]]; then check_tcp; return; fi
+    if [[ $ONLY == logs || $ONLY == profile ]]; then upgrade_node; return; fi
+    if [[ $MODE == install || $ONLY == warp || $ONLY == psiphon ]] && [[ -s $STATE_DIR/panel-summary.md ]]; then
+        if [[ ! -f $NODE_DIR/xray-local/$LOCAL_OUTBOUNDS ]]; then
+            die 'Сначала выполните --only profile и назначьте общий профиль в панели. Порт и внешний путь WS сохранятся.'
+        fi
+    fi
     select_components
     if [[ $MODE == install ]]; then
         settings > "$WORK_DIR/settings.conf"
@@ -1590,6 +1903,7 @@ main() {
     parse_args "$@"
     case $MODE in
         help) return ;;
+        profile) render_profile ;;
         summary)
             [[ -f $STATE_DIR/panel-summary.md ]] || die 'сохранённого отчёта успешной установки нет'
             cat "$STATE_DIR/panel-summary.md" ;;
@@ -1606,7 +1920,7 @@ main() {
             render_all "$RENDER_DIR"
             printf 'Только конфиги, без установки: %s\n\n' "$RENDER_DIR"
             cat "$RENDER_DIR/panel-summary.md" ;;
-        install|only|check) install_node ;;
+        install|only|check|check-tcp) install_node ;;
     esac
 }
 
