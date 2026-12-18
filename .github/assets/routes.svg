@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="234" viewBox="0 0 960 234" role="img" aria-labelledby="title desc">
+  <title id="title">RemnaNode · IPv4</title>
+  <desc id="desc">The panel connects to the API on IP A. Clients use IP B on port 443. nginx terminates TLS and forwards WebSocket and TCP to Xray. DIRECT uses IP A.</desc>
+  <style>
+    svg { font-family: 'Segoe UI', 'Liberation Sans', sans-serif; font-weight: 600; font-size: 22px; }
+    .canvas { fill: #f3f7f9; } .surface { fill: #fff; stroke: #cad9df; } .text { fill: #142f40; }
+    .small { font: bold 16px 'SFMono-Regular', Consolas, 'Liberation Mono', monospace; letter-spacing: .4px; }
+    .lineA, .lineB { stroke-width: 2.5; fill: none; stroke-linejoin: round; stroke-linecap: round; }
+    .lineA { stroke: #047966; } .lineB { stroke: #b74f1a; } .a { fill: #04705f; } .b { fill: #a64715; }
+    @media (prefers-color-scheme: dark) {
+      .canvas { fill: #0d2331; } .surface { fill: #133447; stroke: #345264; } .text { fill: #edf7fa; }
+      .lineA { stroke: #50d7b9; } .lineB { stroke: #ffab72; } .a { fill: #70efd1; } .b { fill: #ffbb8e; }
+    }
+  </style>
+  <rect class="canvas" x="0" y="0" width="960" height="234" rx="16"/>
+  <g class="surface" stroke-width="1.5">
+    <rect x="25" y="26" width="143" height="66" rx="11"/>
+    <rect x="25" y="140" width="143" height="66" rx="11"/>
+    <rect x="318" y="140" width="130" height="66" rx="11"/>
+    <rect x="594" y="26" width="172" height="180" rx="11"/>
+    <path d="M594 116h172"/>
+  </g>
+  <g class="lineA">
+    <path d="M180 59H581m-10-8 10 8-10 8M778 164h152m-10-8 10 8-10 8"/>
+    <rect x="44" y="48" width="24" height="21" rx="3"/><path d="M44 55h24M52 55v14"/>
+  </g>
+  <g class="lineB">
+    <path d="M180 173H306m-10-8 10 8-10 8M460 173H581m-10-8 10 8-10 8"/>
+    <rect x="47" y="159" width="17" height="28" rx="4"/><path d="M54 182h3"/>
+  </g>
+  <g class="text" text-anchor="middle">
+    <text x="112" y="67">Panel</text><text x="113" y="181">Client</text>
+    <text x="383" y="167">nginx</text><text x="383" y="190" class="small">TLS / SNI</text>
+    <text x="680" y="66">RemnaNode</text><text x="680" y="90" class="small a">API</text>
+    <text x="680" y="170">Xray</text>
+    <g class="small">
+      <text x="383" y="48" class="a">IP A · NODE PORT</text>
+      <text x="243" y="158" class="b">IP B :443</text>
+      <text x="521" y="158" class="b">WS / TCP</text>
+      <text x="855" y="151" class="a">DIRECT</text>
+      <text x="855" y="191" class="a">IP A</text>
+    </g>
+  </g>
+</svg>

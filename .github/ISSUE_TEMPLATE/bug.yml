@@ -1,0 +1,50 @@
+name: Ошибка установки / Bug report
+description: Проблема при установке или проверке ноды · Report an installation or diagnostic issue
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Этот отчёт публичный.** Не прикладывайте `.env`, `--summary`, полные логи или скриншоты терминала. Замените адреса на `IP A`, `IP B`, `ws.example.com` и `tcp.example.com`.
+
+        **This report is public.** Do not attach `.env`, `--summary`, full logs or terminal screenshots. Replace addresses with `IP A`, `IP B`, `ws.example.com` and `tcp.example.com`.
+  - type: dropdown
+    id: stage
+    attributes:
+      label: Этап / Stage
+      options:
+        - Установка / Installation
+        - DNS / nginx / TLS
+        - RemnaNode / WS / TCP
+        - WARP / Psiphon
+        - Optimize / ZRAM / XanMod
+        - Другое / Other
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Система и версия скрипта / System and script revision
+      description: Версия Debian, архитектура, виртуализация, дата скачивания или коммит. / Debian version, architecture, virtualization, download date or commit.
+      placeholder: Debian 13 · amd64 · KVM · main (YYYY-MM-DD)
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Что произошло / What happened
+      description: Первый запуск или повторный? Какие опции выбраны и чего вы ожидали? / First run or retry? Which options did you select and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: error
+    attributes:
+      label: Текст ошибки без личных данных / Redacted error message
+      description: Только относящиеся к ошибке строки. / Include only the relevant lines.
+      render: text
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Конфиденциальность / Privacy
+      options:
+        - label: Я убрал ключи, UUID, ссылки подписки, IP, домены и WS Path. / I removed keys, UUIDs, subscription links, IPs, domains and WS paths.
+          required: true

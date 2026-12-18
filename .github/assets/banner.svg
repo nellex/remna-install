@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1200 324" width="1200" height="324" role="img" aria-labelledby="title desc">
+  <title id="title">remna-install</title>
+  <desc id="desc">Remnawave Node installer for Debian 13 amd64. Two IPv4 addresses, one server.</desc>
+  <defs>
+    <clipPath id="frame"><rect width="1200" height="324" rx="24"/></clipPath>
+    <radialGradient id="sky" cx="78%" cy="38%" r="76%">
+      <stop stop-color="#114052"/><stop offset=".65" stop-color="#0b2230"/><stop offset="1" stop-color="#091b28"/>
+    </radialGradient>
+    <linearGradient id="lid" x2=".65" y2="1">
+      <stop stop-color="#347387"/><stop offset=".52" stop-color="#174256"/><stop offset="1" stop-color="#0d3043"/>
+    </linearGradient>
+    <linearGradient id="front" x2="1" y2=".3">
+      <stop stop-color="#18475c"/><stop offset="1" stop-color="#0e2e41"/>
+    </linearGradient>
+    <pattern id="grid" width="88" height="44" patternUnits="userSpaceOnUse">
+      <path d="M0 0L88 44M0 44L88 0" stroke="#82d9ea" stroke-opacity=".1" fill="none"/>
+      <circle cx="44" cy="22" r="1.6" fill="#82d9ea" opacity=".23"/>
+    </pattern>
+    <path id="deck" d="M-139-4L-8-69Q0-73 8-69L139-4Q147 0 139 4L8 69Q0 73-8 69L-139 4Q-147 0-139-4Z"/>
+    <g id="blade" stroke-linejoin="round">
+      <path d="M-143 0v29q0 5 6 8L-8 101Q0 105 8 101L137 37q6-3 6-8V0" fill="#061a29" stroke="#397184" stroke-width="1.5"/>
+      <path d="M-142 1v28q0 5 6 7l128 64q4 2 8 2V70Z" fill="url(#front)"/>
+      <use xlink:href="#deck" fill="url(#lid)" stroke="#63a5b3" stroke-width="2"/>
+      <path d="M-137 8L-8 72Q0 76 8 72L137 8" fill="none" stroke="#8affea" opacity=".55"/>
+      <g transform="translate(-124 19) skewY(26.565)">
+        <rect width="47" height="10" rx="3" fill="#061b2c"/>
+        <path d="M6 5h34" stroke="currentColor" stroke-width="4" stroke-linecap="round"/>
+        <path d="M78 2v8m6-8v8m6-8v8m6-8v8m6-8v8m6-8v8" stroke="#071c2d" stroke-width="3"/>
+      </g>
+      <g transform="translate(22 72) skewY(-26.565)">
+        <path d="M0 0v11m7-11v11m7-11v11m7-11v11m7-11v11m7-11v11m7-11v11m7-11v11m7-11v11m7-11v11" stroke="#29566a" stroke-width="3"/>
+        <circle cx="88" cy="5" r="3.5" fill="currentColor"/><circle cx="98" cy="5" r="3.5" fill="#426876"/>
+      </g>
+    </g>
+    <path id="n" d="M0 0v-62h15v8q7-10 21-10 23 0 23 27V0H43v-35q0-15-12-15-15 0-15 17V0Z"/>
+    <path id="a" fill-rule="evenodd" d="M60 0H45v-8Q38 2 24 2 1 2 1-17q0-17 22-20l21-3q-1-11-13-11-11 0-14 9L3-46q5-18 29-18 28 0 28 25ZM44-29l-16 3q-11 1-11 8 0 8 10 8 17 0 17-16Z"/>
+  </defs>
+  <g clip-path="url(#frame)">
+    <rect width="1200" height="324" fill="url(#sky)"/>
+    <path d="M595 0H1200V324H595L792 226 756 208 844 164 756 120 792 102Z" fill="url(#grid)"/>
+    <g fill="none" stroke-linejoin="round">
+      <path d="M871 90 779 44V20L719-10M860 106 739 46H622M1060 230l104 52v16l64 32M1051 244l94 47v35" stroke="#367082" stroke-width="2"/>
+      <path d="M844 221 766 260v27l-99 49M858 230l-75 38v27l-80 40M1017 79l80-40V18l65-32M1033 88l80-40V27l60-30" stroke="#5aebcb" stroke-width="3"/>
+      <path d="M870 242l-69 35v27l-61 30M1064 102l78-39h25l46-23" stroke="#ffaf63" stroke-width="3"/>
+      <g stroke-width="3" fill="#0c2737">
+        <circle cx="779" cy="32" r="5" stroke="#488296"/><circle cx="739" cy="46" r="4" stroke="#488296"/>
+        <circle cx="766" cy="268" r="6" stroke="#5aebcb"/><circle cx="1113" cy="42" r="6" stroke="#5aebcb"/>
+        <circle cx="801" cy="300" r="5" stroke="#ffaf63"/><circle cx="1158" cy="63" r="6" stroke="#ffaf63"/>
+      </g>
+    </g>
+    <g transform="translate(960 96)">
+      <use xlink:href="#deck" y="150" fill="#031420" opacity=".76"/>
+      <use xlink:href="#blade" y="96" color="#ffaf63"/>
+      <use xlink:href="#blade" y="48" color="#60f3d5"/>
+      <use xlink:href="#blade" color="#60f3d5"/>
+      <use xlink:href="#deck" transform="scale(.84)" fill="none" stroke="#5db5c4" stroke-width="1.5"/>
+      <path d="M-71 3l45-22 11 28M8 21l47-23" stroke="#7cffdd" stroke-width="12" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+    </g>
+    <g font-family="'SFMono-Regular',Consolas,'Liberation Mono',monospace" font-weight="bold">
+      <g transform="translate(62 66)">
+        <circle r="12" fill="#5df1cb" opacity=".13"/><circle r="5.5" fill="#5df1cb"/>
+        <text x="27" y="6" fill="#cfebf1" font-size="19" letter-spacing="2.8">REMNAWAVE <tspan fill="#6797a7">/</tspan> NODE INSTALLER</text>
+      </g>
+      <g transform="translate(54 196) scale(.92)" fill="#f5fbfd">
+        <path d="M0 0v-62h15v12q6-14 25-13v16Q16-49 16-27V0Z"/>
+        <path fill-rule="evenodd" transform="translate(42)" d="M63-26H17q2 15 18 15 10 0 15-9l13 5Q55 2 34 2 1 2 1-31q0-33 32-33 32 0 30 38ZM17-37h30q-2-14-15-14T17-37Z"/>
+        <path transform="translate(116)" d="M0 0v-62h15v8q6-10 19-10 14 0 19 11 8-11 23-11 22 0 22 26V0H82v-36q0-14-11-14-14 0-14 17V0H41v-36q0-14-11-14-14 0-14 17V0Z"/>
+        <use xlink:href="#n" x="227"/><use xlink:href="#a" x="295"/>
+        <g fill="#62f0cc">
+          <path d="M368-37h35v14h-35Z"/><path d="M417 0v-62h16V0Z"/><circle cx="425" cy="-80" r="9"/>
+          <use xlink:href="#n" x="447"/>
+          <path transform="translate(515)" d="M1-16l14-5q3 10 15 10 12 0 12-6 0-5-11-7l-9-2Q3-30 3-45q0-19 26-19 22 0 27 16l-14 5q-3-9-13-9t-10 6q0 5 10 7l10 2q19 4 19 19Q58 2 30 2 6 2 1-16Z"/>
+          <path transform="translate(577)" d="M0-62h11v-16l16-4v20h16v13H27v27q0 11 16 8v14Q11 6 11-20v-29H0Z"/>
+          <use xlink:href="#a" x="626"/><path d="M700 0v-86h16V0ZM731 0v-86h16V0Z"/>
+        </g>
+      </g>
+      <g transform="translate(54 238)" font-size="20" letter-spacing=".6" fill="#d9edf1">
+        <g fill="#112f40" stroke="#36586a"><rect width="163" height="40" rx="8"/><rect x="176" width="120" height="40" rx="8"/><rect x="309" width="151" height="40" rx="8"/></g>
+        <g stroke="#74ecd3" fill="none" stroke-width="2"><path d="M16 12h17v6H16zM16 22h17v6H16zM194 13h14v14h-14zM198 10v3m6-3v3m-6 14v3m6-3v3m-13-13h3m-3 6h3m14-6h3m-3 6h3"/></g>
+        <path d="M326 20h8m0-7v14m0-14h7m-7 14h7" stroke="#ffb978" stroke-width="2" fill="none"/><g fill="#ffb978"><circle cx="326" cy="20" r="3"/><circle cx="341" cy="13" r="3"/><circle cx="341" cy="27" r="3"/></g>
+        <text x="46" y="27">Debian 13</text><text x="224" y="27">amd64</text><text x="355" y="27">2 × IPv4</text>
+      </g>
+    </g>
+  </g>
+</svg>
