@@ -1195,43 +1195,76 @@ install_dependencies() {
 
 # Accept the previous generated version on a limits upgrade, never a hand edit.
 protect_config() {
-    local current=$1 candidate=$2 previous=${3:-}
+    local current=$1 candidate=$2 alt
+    shift 2
     [[ ! -L $current && ! -L $current.new ]] || die "символическая ссылка вместо управляемого файла $current или $current.new"
     if [[ ! -e $current ]] || cmp -s "$current" "$candidate"; then return; fi
-    if [[ -n $previous && -f $previous ]] && cmp -s "$current" "$previous"; then return; fi
+    for alt in "$@"; do
+        if [[ -n $alt && -f $alt ]] && cmp -s "$current" "$alt"; then return; fi
+    done
     install -m 600 "$candidate" "$current.new"
     die "$current изменён вручную. Сравните с $current.new и повторите установку."
 }
 
 prepare_compose() {
-    local before=$1 current=$NODE_DIR/compose.yaml candidate=$WORK_DIR/compose.yaml previous=$WORK_DIR/old-compose.yaml
+    local current=$NODE_DIR/compose.yaml candidate=$WORK_DIR/compose.yaml
+    local current_tuned=$TUNED tuned
+    local -a variants=()
     render_compose > "$candidate"
     [[ ! -L $current ]] || die 'compose.yaml не должен быть символической ссылкой'
     if [[ ! -e $current ]] || cmp -s "$current" "$candidate"; then return; fi
-    if ((before != TUNED)); then
-        TUNED=$before render_compose > "$previous"
-        if cmp -s "$current" "$previous"; then return; fi
-    fi
-    TUNED=$before render_compose before-shared > "$previous"
-    protect_config "$current" "$candidate" "$previous"
+    for tuned in 0 1; do
+        TUNED=$tuned
+        render_compose > "$WORK_DIR/compose-$tuned.yaml"
+        variants+=("$WORK_DIR/compose-$tuned.yaml")
+        TUNED=$current_tuned
+    done
+    for tuned in 0 1; do
+        TUNED=$tuned
+        render_compose before-shared > "$WORK_DIR/compose-old-$tuned.yaml"
+        variants+=("$WORK_DIR/compose-old-$tuned.yaml")
+        TUNED=$current_tuned
+    done
+    TUNED=$current_tuned
+    # Preserve a previous generated layout during resume, but reject manual edits.
+    protect_config "$current" "$candidate" "${variants[@]}"
 }
 
 prepare_limits() {
-    local before=$TUNED
+    local before=$TUNED current_tuned mode tuned stock
+    local -a variants=()
     if ((OPTIMIZE && ! TUNED)); then
         render_main_nginx tls > "$WORK_DIR/old-nginx.conf"
         TUNED=1
     fi
+    current_tuned=$TUNED
     render_main_nginx tls > "$WORK_DIR/nginx.conf"
     prepare_compose "$before"
     if [[ -s $STATE_DIR/panel-summary.md ]]; then
-        protect_config /etc/nginx/nginx.conf "$WORK_DIR/nginx.conf" "$WORK_DIR/old-nginx.conf"
+        # Accept both generated TLS variants to recover from an earlier interrupted limits update.
+        for tuned in 0 1; do
+            TUNED=$tuned
+            render_main_nginx tls > "$WORK_DIR/retry-tls-$tuned.conf"
+            variants+=("$WORK_DIR/retry-tls-$tuned.conf")
+        done
+        TUNED=$current_tuned
+        protect_config /etc/nginx/nginx.conf "$WORK_DIR/nginx.conf" "${variants[@]}"
     elif [[ -e /etc/nginx/nginx.conf || -L /etc/nginx/nginx.conf ]]; then
-        local stock
         stock=$(dpkg-query -W -f='${Conffiles}' nginx-common | awk '$1=="/etc/nginx/nginx.conf"{print $2}')
-        if [[ -n $stock && ! -L /etc/nginx/nginx.conf ]] && printf '%s  /etc/nginx/nginx.conf\n' "$stock" | md5sum --status -c -; then return; fi
-        render_main_nginx http > "$WORK_DIR/retry-http.conf"
-        protect_config /etc/nginx/nginx.conf "$WORK_DIR/nginx.conf" "$WORK_DIR/retry-http.conf"
+        if [[ -n $stock && ! -L /etc/nginx/nginx.conf ]] && printf '%s  /etc/nginx/nginx.conf\n' "$stock" | md5sum --status -c -; then
+            TUNED=$current_tuned
+            return
+        fi
+        # An interrupted first install can leave either the HTTP-only or TLS main config on disk.
+        for mode in http tls; do
+            for tuned in 0 1; do
+                TUNED=$tuned
+                render_main_nginx "$mode" > "$WORK_DIR/retry-$mode-$tuned.conf"
+                variants+=("$WORK_DIR/retry-$mode-$tuned.conf")
+            done
+        done
+        TUNED=$current_tuned
+        protect_config /etc/nginx/nginx.conf "$WORK_DIR/nginx.conf" "${variants[@]}"
     fi
 }
 
@@ -1272,33 +1305,80 @@ check_node_logs() {
 }
 
 check_local_mount() {
+    local mounts
+    mounts=$(docker inspect -f '{{json .Mounts}}' remnanode) ||
+        die 'не удалось проверить mount-точки RemnaNode'
+    if [[ $mounts == \[* ]]; then
+        python3 -I - "$mounts" "$NODE_DIR/xray-local" "$LOCAL_CONFIG" <<'PY' ||
+import json, sys
+try:
+    mounts = json.loads(sys.argv[1])
+except ValueError:
+    sys.exit(1)
+if not isinstance(mounts, list) or not any(
+    isinstance(item, dict)
+    and item.get("Source") == sys.argv[2]
+    and item.get("Destination") == sys.argv[3]
+    and item.get("RW") is False
+    for item in mounts
+):
+    sys.exit(1)
+PY
+            die 'каталог локальных выходов не смонтирован в RemnaNode в режиме только чтения'
+    fi
     docker exec remnanode sh -ec 'test "$XRAY_LOCATION_CONFDIR" = "$1" && test -d "$1"' _ "$LOCAL_CONFIG" ||
         die 'каталог локальных выходов недоступен в RemnaNode'
 }
 
+restore_file() {
+    local source=$1 destination=$2 mode=$3
+    [[ -s $source ]] || return 0
+    if install -m "$mode" "$source" "$destination"; then return 0; fi
+    warn "Не удалось восстановить $destination. Проверьте файл вручную."
+    return 1
+}
+
 # Only restore files saved by this attempt, never an older backup from STATE_DIR.
 rollback_deploy() {
-    local rc=$1
-    if ((rc == 0)); then return; fi
+    local rc=$1 restored_nginx=0
+    if ((rc == 0)); then return 0; fi
+    if [[ -e $WORK_DIR/rollback.done ]]; then exit "$rc"; fi
+    : > "$WORK_DIR/rollback.done" 2>/dev/null || true
+    set +e
     warn 'Новая конфигурация не прошла проверку. Восстанавливаю прежние параметры RemnaNode.'
-    if [[ -s $WORK_DIR/previous.http ]]; then
-        install -m 644 "$WORK_DIR/previous.http" /etc/nginx/conf.d/remna-node.conf
-        systemctl reload nginx || warn 'Не удалось перечитать восстановленный nginx. Проверьте nginx -t.'
+    if [[ -s $WORK_DIR/previous.main-nginx ]] && restore_file "$WORK_DIR/previous.main-nginx" /etc/nginx/nginx.conf 644; then
+        restored_nginx=1
+    fi
+    if [[ -s $WORK_DIR/previous.http ]] && restore_file "$WORK_DIR/previous.http" /etc/nginx/conf.d/remna-node.conf 644; then
+        restored_nginx=1
+    fi
+    if ((restored_nginx)); then
+        if ! nginx -t || ! systemctl reload nginx; then
+            warn 'Не удалось перечитать восстановленный nginx. Проверьте nginx -t.'
+        fi
     fi
     if [[ -s $WORK_DIR/previous.profile ]]; then
-        install -m 600 "$WORK_DIR/previous.profile" "$STATE_DIR/xray-profile.json"
+        restore_file "$WORK_DIR/previous.profile" "$STATE_DIR/xray-profile.json" 600
     fi
     if [[ -s $WORK_DIR/previous.outbounds ]]; then
-        install -m 600 "$WORK_DIR/previous.outbounds" "$NODE_DIR/xray-local/$LOCAL_OUTBOUNDS"
+        restore_file "$WORK_DIR/previous.outbounds" "$NODE_DIR/xray-local/$LOCAL_OUTBOUNDS" 600
     elif [[ -e $WORK_DIR/added.outbounds ]]; then
-        rm -f -- "$NODE_DIR/xray-local/$LOCAL_OUTBOUNDS"
+        if ! rm -f -- "$NODE_DIR/xray-local/$LOCAL_OUTBOUNDS"; then
+            warn 'Не удалось удалить добавленный файл локальных выходов. Проверьте xray-local вручную.'
+        fi
     fi
-    if [[ ! -s $WORK_DIR/previous.yaml && ! -s $WORK_DIR/previous.env ]]; then return; fi
-    if [[ -s $WORK_DIR/previous.env ]]; then install -m 600 "$WORK_DIR/previous.env" "$NODE_DIR/.env"; fi
-    if [[ -s $WORK_DIR/previous.yaml ]]; then install -m 600 "$WORK_DIR/previous.yaml" "$NODE_DIR/compose.yaml"; fi
-    if ! compose up -d --no-deps --wait --wait-timeout 30 remnanode || ! wait_listener "$NODE_PORT" 30; then
-        warn 'Прежний API не ответил. Проверьте docker logs remnanode; перезагрузка запрещена.'
+    if [[ -s $WORK_DIR/previous.env ]]; then
+        restore_file "$WORK_DIR/previous.env" "$NODE_DIR/.env" 600
     fi
+    if [[ -s $WORK_DIR/previous.yaml ]]; then
+        restore_file "$WORK_DIR/previous.yaml" "$NODE_DIR/compose.yaml" 600
+    fi
+    if [[ -s $WORK_DIR/previous.yaml || -s $WORK_DIR/previous.env ]]; then
+        if ! compose up -d --no-deps --wait --wait-timeout 30 remnanode || ! wait_listener "$NODE_PORT" 30; then
+            warn 'Прежний API не ответил. Проверьте docker logs remnanode; перезагрузка запрещена.'
+        fi
+    fi
+    exit "$rc"
 }
 
 check_compose_owner() {
@@ -1387,9 +1467,15 @@ upgrade_node() {
     fi
 }
 
+save_previous_main_nginx() {
+    if [[ -s $STATE_DIR/panel-summary.md && -f /etc/nginx/nginx.conf && ! -e $WORK_DIR/previous.main-nginx ]]; then
+        install -m 600 /etc/nginx/nginx.conf "$WORK_DIR/previous.main-nginx"
+    fi
+}
+
 install_core() {
     local previous=0
-    if [[ -f $STATE_DIR/original-nginx.conf ]]; then previous=1; fi
+    if [[ -s $STATE_DIR/panel-summary.md || -f $STATE_DIR/nginx.cutover ]]; then previous=1; fi
     docker compose version >/dev/null
     mkdir -p -- "$NODE_DIR"
     chmod 700 -- "$NODE_DIR"
@@ -1418,10 +1504,13 @@ install_core() {
     local first_config=$WORK_DIR/nginx-http.conf
     if [[ -s /etc/letsencrypt/live/$WS_DOMAIN/fullchain.pem ]]; then first_config=$WORK_DIR/nginx.conf; fi
     nginx -t -c "$first_config"
+    save_previous_main_nginx
     install -m 644 "$first_config" /etc/nginx/nginx.conf
     systemctl enable nginx
     # Only the initial cutover from Debian's wildcard :80 requires a full restart.
+    # Do not treat a saved backup as proof that the restart succeeded.
     if ((previous)); then systemctl reload-or-restart nginx; else systemctl restart nginx; fi
+    : > "$STATE_DIR/nginx.cutover"
 
     PHASE=certificate
     log 'Выпуск / проверка сертификата обоих доменов через HTTP-01'
@@ -1432,6 +1521,7 @@ install_core() {
     install -m 750 "$WORK_DIR/renew-nginx" /etc/letsencrypt/renewal-hooks/deploy/remna-nginx
     if [[ $first_config != "$WORK_DIR/nginx.conf" ]]; then
         nginx -t -c "$WORK_DIR/nginx.conf"
+        save_previous_main_nginx
         install -m 644 "$WORK_DIR/nginx.conf" /etc/nginx/nginx.conf
         systemctl reload nginx
     fi
@@ -1748,11 +1838,26 @@ verify_kernel() {
     log "Проверены $kernel, initramfs, драйвер $driver и запись GRUB"
 }
 
+root_controller_drivers() {
+    local dir=$1 driver
+    while [[ $dir == /sys/devices/* ]]; do
+        if [[ -L $dir/driver ]]; then
+            driver=$(readlink -f "$dir/driver" 2>/dev/null || true)
+            driver=${driver##*/}
+            case $driver in
+                ''|sd|sd_mod|scsi_mod|libata|pcieport|pci|pci_express) ;;
+                *) printf '%s\n' "$driver" ;;
+            esac
+        fi
+        dir=${dir%/*}
+    done
+}
+
 # The stock cloud kernel can have the root device or filesystem built in while
 # XanMod ships it as a module. Modules on the unmounted root do not help boot.
 verify_root_drivers() {
     local kernel=$1 dev driver fs file listing
-    local -a required=()
+    local -a required=() controllers=()
     dev=$(readlink -f "/sys/dev/block/$(findmnt -rn -o MAJ:MIN --target /)")
     if [[ -f $dev/partition ]]; then dev=${dev%/*}; fi
     case ${dev##*/} in
@@ -1761,7 +1866,14 @@ verify_root_drivers() {
         nvme*n*) required+=(nvme) ;;
         sd[a-z]*)
             required+=(sd_mod)
-            if [[ $dev == */virtio*/host* ]]; then required+=(virtio_pci virtio_scsi); fi ;;
+            if [[ $dev == */virtio*/host* ]]; then
+                required+=(virtio_pci virtio_scsi)
+            else
+                mapfile -t controllers < <(root_controller_drivers "$dev" | sort -u)
+                ((${#controllers[@]} > 0)) ||
+                    die 'Не удалось определить драйвер контроллера системного диска. Проверьте initramfs вручную до перезагрузки.'
+                required+=("${controllers[@]}")
+            fi ;;
         *) die 'Не удалось проверить драйвер системного диска. Проверьте initramfs вручную до перезагрузки.' ;;
     esac
     fs=$(findmnt -rn -o FSTYPE --target /)
@@ -2117,14 +2229,21 @@ PY
 check_node() {
     PHASE=diagnostics
     check_xray_process
-    if grep -Fq 'XRAY_LOCATION_CONFDIR:' "$NODE_DIR/compose.yaml"; then
+    local has_local=0 shared_profile=0 exits=$NODE_DIR/xray-local/$LOCAL_OUTBOUNDS
+    if grep -Fq 'XRAY_LOCATION_CONFDIR:' "$NODE_DIR/compose.yaml"; then has_local=1; fi
+    if [[ -s $STATE_DIR/xray-profile.json ]] && grep -Eq "\"tag\"[[:space:]]*:[[:space:]]*\"$WS_TAG\"" "$STATE_DIR/xray-profile.json"; then
+        shared_profile=1
+    fi
+    if ((shared_profile && has_local == 0)); then
+        die 'Сохранён общий профиль, но Compose не подключает локальные выходы. Восстановите его через --only profile.'
+    fi
+    if ((has_local)); then
         check_node_logs
         check_local_mount
-        local exits=$NODE_DIR/xray-local/$LOCAL_OUTBOUNDS
         if [[ -f $exits ]]; then
             render_local_outbounds > "$WORK_DIR/expected-outbounds.json"
             cmp -s "$WORK_DIR/expected-outbounds.json" "$exits" || die 'Локальные выходы расходятся с сохранёнными настройками. Проверьте xray-local.'
-        elif grep -Fq "\"tag\": \"$WS_TAG\"" "$STATE_DIR/xray-profile.json"; then
+        elif ((shared_profile)); then
             die 'Нет файла локальных выходов. Восстановите его через --only profile.'
         fi
     else
