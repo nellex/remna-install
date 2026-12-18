@@ -6,14 +6,22 @@ umask 077
 
 readonly STATE_DIR=/opt/remna-install
 readonly NODE_DIR=/opt/remnanode
-readonly WS_PORT=27020 TCP_PORT=27021 HTTP_PORT=18080
+readonly -a PORT_KEYS=(NODE_PORT HTTP_PORT WS_PORT TCP_PORT)
+readonly -A PORT_DEFAULTS=([NODE_PORT]=2112 [HTTP_PORT]=18080 [WS_PORT]=27020 [TCP_PORT]=27021)
+readonly -A PORT_LABELS=(
+    [NODE_PORT]='Порт API RemnaNode для подключения панели (IP A)'
+    [HTTP_PORT]='Порт HTTP nginx (localhost)'
+    [WS_PORT]='Порт WebSocket Xray (localhost)'
+    [TCP_PORT]='Порт TCP Xray (localhost)'
+)
 readonly WS_UPSTREAM=/ws WS_TAG=SHARED-WS TCP_TAG=SHARED-TCP
 readonly LOCAL_CONFIG=/etc/remna-xray LOCAL_OUTBOUNDS=90-outbounds-tail.json
-readonly -a SETTING_KEYS=(NAME MGMT_IP CLIENT_IP CLIENT_PREFIX IFACE WS_DOMAIN TCP_DOMAIN WS_PATH NODE_PORT EMAIL)
+readonly -a SETTING_KEYS=(NAME MGMT_IP CLIENT_IP CLIENT_PREFIX IFACE WS_DOMAIN TCP_DOMAIN WS_PATH "${PORT_KEYS[@]}" EMAIL)
 readonly NAME_RULE='Имя ноды: от 1 до 31 символа. Начните со строчной латинской буквы, далее допустимы a-z, 0-9 и дефис.'
-readonly PORT_RULE="Порт API: 1024–65535, кроме $HTTP_PORT, $WS_PORT и $TCP_PORT. Для Psiphon оставьте 1080 свободным."
+readonly PORT_RULE='укажите отдельный свободный TCP-порт 1024–65535 без ведущих нулей. Для Psiphon оставьте 1080 свободным.'
 readonly NODE_IMAGE=remnawave/node@sha256:3d5fde656a36920f53c5c080f2dc821df8318f453803b07c4e5242752a549d69
-NAME='' MGMT_IP='' CLIENT_IP='' CLIENT_PREFIX='' IFACE='' WS_DOMAIN='' TCP_DOMAIN='' WS_PATH='' NODE_PORT='' EMAIL=''
+NAME='' MGMT_IP='' CLIENT_IP='' CLIENT_PREFIX='' IFACE='' WS_DOMAIN='' TCP_DOMAIN='' WS_PATH='' EMAIL=''
+NODE_PORT='' HTTP_PORT='' WS_PORT='' TCP_PORT=''
 SECRET_FILE='' RENDER_DIR='' WORK_DIR='' MODE=install NON_INTERACTIVE=0 PHASE=arguments
 WARP='' PSIPHON='' OPTIMIZE='' ZRAM='' XANMOD='' ONLY='' TUNED=0
 WARP_PROFILE='' WARP_JSON='' SOCKS_GATEWAY=''
@@ -42,12 +50,17 @@ SECRET_KEY и ссылка VLESS видны при вводе. Не включа
   --ws-domain DOMAIN     домен WebSocket, A-запись на IP B
   --tcp-domain DOMAIN    отдельный домен TCP/TLS, A-запись на IP B
   --ws-path /PATH        внешний Path хоста WS; случайный по умолчанию, сохраняется
-  --node-port PORT       порт API RemnaNode на IP A (1024–65535), без вопроса; по умолчанию 2112
+  --node-port PORT       API RemnaNode на IP A (2112)
+  --http-port PORT       внутренний HTTP nginx на localhost (18080)
+  --ws-port PORT         WebSocket Xray на localhost и в контейнере (27020)
+  --tcp-port PORT        TCP Xray на localhost и в контейнере (27021)
+                         четыре разных порта 1024–65535; 1080 несовместим с Psiphon
   --email EMAIL          email Let's Encrypt
   --secret-file PATH     файл с SECRET_KEY из панели (не hex-ключ собственного изготовления)
   --non-interactive      вместо вопросов завершаться при нехватке параметров
   --render DIR           только создать конфиги и таблицу в DIR, без root и сети
-  --profile              вывести общий JSON панели без параметров VPS, root и сети
+  --profile              вывести базовый JSON с сохранёнными портами или стандартной парой;
+                         для другой пары укажите --ws-port и --tcp-port
   --summary              вывести сохранённую таблицу установленной ноды
   --check                диагностика служб, WS Upgrade, TLS и выходов без смены настроек
   --check-tcp            проверить TCP на старой или новой ноде без изменений;
@@ -73,7 +86,8 @@ SECRET_KEY и ссылка VLESS видны при вводе. Не включа
                          изменённый контейнер будет пересоздан с сохранением порта
                          (--only warp принимает те же условия, что --warp)
 
-Общий профиль: DIRECT по умолчанию. Укажите внешний Path из таблицы в хосте WS.
+Для общего профиля порты WS и TCP должны совпадать на всех его нодах.
+Клиентские порты 80/443 не меняются. Выбранные порты сохраняются при установке.
 Правила для warp-out и psiphon-out (TCP) задаются в панели. Если выхода на VPS нет,
 трафик по такому правилу блокируется. Каталог xray-local не передавайте в панель.
 Перезагрузка — только по явному подтверждению в терминале.
@@ -103,7 +117,7 @@ parse_args() {
                 [[ -z ${!option} ]] || die "повторный параметр $1"
                 printf -v "$option" '%s' "$enabled"
                 shift; continue ;;
-            --name|--mgmt-ip|--client-ip|--client-prefix|--interface|--ws-domain|--tcp-domain|--ws-path|--node-port|--email|--secret-file|--render|--only|--warp-profile|--psiphon-gateway)
+            --name|--mgmt-ip|--client-ip|--client-prefix|--interface|--ws-domain|--tcp-domain|--ws-path|--node-port|--http-port|--ws-port|--tcp-port|--email|--secret-file|--render|--only|--warp-profile|--psiphon-gateway)
                 (($# >= 2)) && [[ -n $2 && $2 != --* ]] || die "$1 требует значение" ;;
             *) die "неизвестный параметр $1" ;;
         esac
@@ -111,7 +125,11 @@ parse_args() {
             --name) NAME=$2 ;; --mgmt-ip) MGMT_IP=$2 ;; --client-ip) CLIENT_IP=$2 ;;
             --client-prefix) CLIENT_PREFIX=$2 ;; --interface) IFACE=$2 ;;
             --ws-domain) WS_DOMAIN=$2 ;; --tcp-domain) TCP_DOMAIN=$2 ;;
-            --ws-path) WS_PATH=$2 ;; --node-port) NODE_PORT=$2 ;; --email) EMAIL=$2 ;;
+            --ws-path) WS_PATH=$2 ;; --email) EMAIL=$2 ;;
+            --node-port|--http-port|--ws-port|--tcp-port)
+                option=${1#--}; option=${option/-/_}; option=${option^^}
+                [[ -z ${!option} ]] || die "повторный параметр $1"
+                printf -v "$option" '%s' "$2" ;;
             --secret-file) SECRET_FILE=$2 ;;
             --render) set_mode render; RENDER_DIR=$2; NON_INTERACTIVE=1 ;;
             --warp-profile) WARP_PROFILE=$2 ;;
@@ -121,7 +139,8 @@ parse_args() {
         shift 2
     done
     if [[ $MODE != install && $MODE != render ]]; then
-        [[ -z $NAME$MGMT_IP$CLIENT_IP$CLIENT_PREFIX$IFACE$WS_DOMAIN$TCP_DOMAIN$WS_PATH$NODE_PORT$EMAIL$SECRET_FILE ]] ||
+        [[ -z $NAME$MGMT_IP$CLIENT_IP$CLIENT_PREFIX$IFACE$WS_DOMAIN$TCP_DOMAIN$WS_PATH$NODE_PORT$HTTP_PORT$EMAIL$SECRET_FILE &&
+            ( $MODE == profile || -z $WS_PORT$TCP_PORT ) ]] ||
             die 'этот режим не принимает параметры установки ноды'
         [[ -z $WARP$PSIPHON$OPTIMIZE$XANMOD ]] || die 'не смешивайте режим обслуживания и выбор этапов'
         [[ -z $WARP_PROFILE || $ONLY == warp ]] || die '--warp-profile доступен с --only warp'
@@ -163,6 +182,10 @@ load_settings() {
         [[ ! -v saved[$key] ]] || die "повтор $key в settings.conf"
         saved[$key]=$value
     done < "$1"
+    # Older installations stored only NODE_PORT. A partially saved new layout is invalid.
+    if [[ ! -v saved[HTTP_PORT] && ! -v saved[WS_PORT] && ! -v saved[TCP_PORT] ]]; then
+        for key in HTTP_PORT WS_PORT TCP_PORT; do saved[$key]=${PORT_DEFAULTS[$key]}; done
+    fi
     for key in "${SETTING_KEYS[@]}"; do
         [[ -v saved[$key] ]] || die "нет $key в settings.conf; восстановите параметры ноды"
         if [[ -z ${!key} ]]; then
@@ -236,8 +259,8 @@ select_components() {
     if [[ -n $WARP_JSON && $WARP == 0 && $MODE == install ]]; then
         log 'Сохранённый выход WARP остаётся в локальной конфигурации.'
     fi
-    if [[ $NODE_PORT == 1080 && -z $PSIPHON ]]; then
-        warn 'Порт 1080 выбран для API RemnaNode, поэтому установка Psiphon недоступна.'
+    if [[ -z $PSIPHON ]] && port_selected 1080; then
+        warn 'Порт 1080 уже выбран для ноды, поэтому установка Psiphon недоступна.'
         PSIPHON=0
     fi
     choose PSIPHON 'Установить Psiphon (SOCKS5, нужен /dev/net/tun)?' да
@@ -256,13 +279,44 @@ valid_node_name() {
     [[ $1 =~ ^[a-z][a-z0-9-]{0,30}$ ]]
 }
 
-valid_node_port() {
-    [[ $NODE_PORT =~ ^[1-9][0-9]{3,4}$ ]] || return 1
-    ((NODE_PORT >= 1024 && NODE_PORT <= 65535)) || return 1
-    case $NODE_PORT in
-        "$HTTP_PORT"|"$WS_PORT"|"$TCP_PORT") return 1 ;;
-        1080) [[ $PSIPHON != 1 && -z $SOCKS_GATEWAY ]] ;;
-    esac
+port_selected() {
+    local key
+    for key in "${PORT_KEYS[@]}"; do
+        if [[ $key != "${2:-}" && ${!key} == "$1" ]]; then return 0; fi
+    done
+    return 1
+}
+
+valid_port() {
+    local key=$1 value=${!1}
+    [[ $value =~ ^[1-9][0-9]{3,4}$ ]] && ((value >= 1024 && value <= 65535)) &&
+        [[ $value != 1080 || ( $PSIPHON != 1 && -z $SOCKS_GATEWAY ) ]] &&
+        ! port_selected "$value" "$key"
+}
+
+validate_ports() {
+    local key
+    for key in "$@"; do
+        valid_port "$key" || die "${PORT_LABELS[$key]}: $PORT_RULE"
+    done
+}
+
+collect_ports() {
+    local key occupied
+    if ((NON_INTERACTIVE == 0)) && [[ -z $WS_PORT || -z $TCP_PORT ]]; then
+        log 'Порты ноды. Для общего профиля используйте одну пару WS/TCP на всех нодах.'
+    fi
+    for key in "${PORT_KEYS[@]}"; do
+        [[ -z ${!key} ]] || continue
+        while :; do
+            prompt "$key" "${PORT_LABELS[$key]}" "${PORT_DEFAULTS[$key]}"
+            if ((NON_INTERACTIVE)); then break; fi
+            if ! valid_port "$key"; then warn "${PORT_LABELS[$key]}: $PORT_RULE"; continue; fi
+            occupied=$(ss -H -ltn "sport = :${!key}") || die 'не удалось проверить занятые порты'
+            [[ -n $occupied ]] || break
+            warn "TCP-порт ${!key} уже занят. Выберите другой порт."
+        done
+    done
 }
 
 valid_ipv4() {
@@ -338,18 +392,7 @@ collect_settings() {
         IFACE=${IFACE:-eth0}
     fi
     [[ -n $CLIENT_PREFIX ]] || prompt CLIENT_PREFIX 'Префикс IP B по данным провайдера (например 24 или 32)'
-    if [[ -z $NODE_PORT ]]; then
-        while :; do
-            prompt NODE_PORT 'Порт API RemnaNode для подключения панели (IP A)' 2112
-            if ((NON_INTERACTIVE)); then break; fi
-            if ! valid_node_port; then warn "$PORT_RULE"; continue; fi
-            if [[ -n $(ss -H -ltn "sport = :$NODE_PORT") ]]; then
-                warn "TCP-порт $NODE_PORT уже занят. Выберите другой порт."
-                continue
-            fi
-            break
-        done
-    fi
+    collect_ports
     [[ -n $WS_DOMAIN ]] || prompt WS_DOMAIN 'Домен WebSocket (без https://)'
     [[ -n $TCP_DOMAIN ]] || prompt TCP_DOMAIN 'Домен TCP/TLS (без https://)'
     if [[ -z $WS_PATH ]]; then
@@ -367,7 +410,7 @@ validate_settings() {
     if ! valid_domain "$WS_DOMAIN" || ! valid_domain "$TCP_DOMAIN"; then die 'некорректный домен (только ASCII / punycode, без схемы URL)'; fi
     [[ $WS_DOMAIN != "$TCP_DOMAIN" ]] || die 'для WS и TCP/TLS нужны разные домены'
     [[ $WS_PATH =~ ^/[a-zA-Z0-9/_-]{1,160}$ && $WS_PATH != *//* ]] || die 'путь WS: / и латинские буквы, цифры, дефис, подчёркивание, без //'
-    valid_node_port || die "$PORT_RULE"
+    validate_ports "${PORT_KEYS[@]}"
     valid_email "$EMAIL" || die 'некорректный email'
 }
 
@@ -553,8 +596,8 @@ render_local_outbounds() {
     printf ']}\n'
 }
 
-# Keep the panel profile identical on every VPS. An unavailable optional route
-# must block explicitly selected traffic instead of falling back to DIRECT.
+# Nodes sharing a profile must use the same Xray listener ports. Optional
+# outbounds stay blocked until the node supplies its local configuration.
 render_profile() {
     cat <<EOF
 {
@@ -603,7 +646,8 @@ render_summary() {
 ## Параметры для Remnawave
 
 Нода: $NAME  |  Address: $MGMT_IP  |  Node port: $NODE_PORT
-Общий профиль панели: $STATE_DIR/xray-profile.json (один для всех нод)
+Локальные порты: nginx HTTP $HTTP_PORT | Xray WS $WS_PORT | Xray TCP $TCP_PORT
+Базовый профиль: $STATE_DIR/xray-profile.json (общий для нод с одинаковой парой WS/TCP)
 SECRET_KEY хранится в $NODE_DIR/.env и в отчёт не выводится.
 
 | Параметр | WebSocket | TCP/TLS |
@@ -625,12 +669,8 @@ TLS завершается в nginx. В профиле Xray оба inbound им�
 порты $WS_PORT/$TCP_PORT и listen=0.0.0.0 ВНУТРИ контейнера.
 Снаружи эти порты опубликованы только на 127.0.0.1.
 
-Один раз создайте Config Profile из --profile. Выберите его и оба inbound на ноде.
-Привяжите два хоста к этой ноде и соответствующим inbound. Для WS обязательно
-заполните Path из таблицы: nginx заменит его на внутренний $WS_UPSTREAM. В обоих хостах
-укажите TLS и SNI. Проверьте подключение клиентом после обновления подписки.
-Проверьте доступ сквада к обоим inbound. В хосте WS для клиентов Xray JSON
-используйте поле Mux (не Sockopt):
+Не заменяйте действующие правила маршрутизации базовым шаблоном.
+Mux (WebSocket, Xray JSON):
 {"enabled":true,"concurrency":8,"xudpConcurrency":16,"xudpProxyUDP443":"reject"}
 
 По умолчанию — DIRECT (IP A). Правила для дополнительных выходов добавляйте
@@ -885,7 +925,7 @@ verify_warp() (
         attempts+=(500 1701 4500)
     fi
     port=$(shuf -i 32768-60999 -n 1)
-    [[ $port != "$NODE_PORT" ]] || port=31000
+    while port_selected "$port"; do ((port+=1)); done
     trap 'if [[ -n $cid ]]; then docker rm -f "$cid" >/dev/null; fi' EXIT
     for udp in "${attempts[@]}"; do
         if [[ -n $udp ]]; then
@@ -2156,7 +2196,17 @@ main() {
     parse_args "$@"
     case $MODE in
         help) return ;;
-        profile) render_profile ;;
+        profile)
+            if [[ -z $WS_PORT$TCP_PORT && -r $STATE_DIR/settings.conf && -f $STATE_DIR/settings.conf && ! -L $STATE_DIR/settings.conf ]]; then
+                load_settings "$STATE_DIR/settings.conf"
+                load_components
+                validate_settings
+            else
+                WS_PORT=${WS_PORT:-${PORT_DEFAULTS[WS_PORT]}}
+                TCP_PORT=${TCP_PORT:-${PORT_DEFAULTS[TCP_PORT]}}
+                validate_ports WS_PORT TCP_PORT
+            fi
+            render_profile ;;
         summary)
             [[ -f $STATE_DIR/panel-summary.md && -s $STATE_DIR/panel-summary.md && ! -L $STATE_DIR/panel-summary.md ]] || die 'сохранённого отчёта успешной установки нет'
             cat "$STATE_DIR/panel-summary.md" ;;

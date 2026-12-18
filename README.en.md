@@ -9,7 +9,6 @@
 <p align="center">
   <a href="#quick-start">Quick start</a> &nbsp;·&nbsp;
   <a href="#requirements">Requirements</a> &nbsp;·&nbsp;
-  <a href="#panel-setup">Panel setup</a> &nbsp;·&nbsp;
   <a href="#usage">Usage</a> &nbsp;·&nbsp;
   <a href="#faq">FAQ</a>
 </p>
@@ -29,9 +28,9 @@ bash ~/remna-install.sh
 
 This saves the [installer](install.sh) from `main` as `~/remna-install.sh`. To inspect it first, run just the first line without `&&`.
 
-1. Enter the node name, confirm **IP A**, then enter **IP B** and its prefix if prompted. The default API port is `2112`.
+1. Enter the node name, confirm **IP A**, then enter **IP B** and its prefix if prompted. Set four ports: RemnaNode API (`2112` by default), internal nginx HTTP (`18080`), WebSocket (`27020`) and TCP (`27021`). Press Enter to keep a default. Nodes sharing a profile must use the same WS and TCP ports.
 2. Provide both hostnames without `https://` and a Let's Encrypt email address. Choose [optional components](#optional-components) and paste the node's `SECRET_KEY` value from the panel without quotes or the `SECRET_KEY=` prefix.
-3. Use the resulting table to [configure the node and two hosts](#panel-setup). Once the settings take effect, run `bash ~/remna-install.sh --check`.
+3. At the end, the installer prints the parameter table for the panel. Once the node is configured in the panel, run `bash ~/remna-install.sh --check`.
 
 > [!WARNING]
 > Both `SECRET_KEY` and `vless://` links are visible as you type. Keep them out of recordings and screenshots. Press `Ctrl+U` to clear the line before pressing Enter.
@@ -44,7 +43,8 @@ After downloading the script, use `--render` to create a **new** directory with 
 ```bash
 bash ~/remna-install.sh --render ./node-preview \
   --name node01 --mgmt-ip 192.0.2.10 --client-ip 192.0.2.20 \
-  --client-prefix 32 --interface eth0 --node-port 2112 \
+  --client-prefix 32 --interface eth0 \
+  --node-port 2112 --http-port 18080 --ws-port 27020 --tcp-port 27021 \
   --ws-domain ws.example.com --tcp-domain tcp.example.com \
   --email admin@example.com
 ```
@@ -71,10 +71,10 @@ Open `node-preview/panel-summary.md`. Pick a new directory name for each run. Us
 | Bind address | TCP ports | Access |
 | :--- | :--- | :--- |
 | **IP A** | `2112` by default | Panel only. Restrict the API port to the panel's IP in your provider's firewall. |
-| **IP B** | `80`, `443` | Public: HTTP-01 for certificate issuance and renewal, TLS for clients. |
-| **localhost** | `18080`, `27020`, `27021` | Internal nginx, WS and TCP listeners. Do not expose these ports publicly. |
+| **IP B** | `80`, `443` | Public: HTTP-01 for certificate issuance and renewal, TLS for clients. These two ports are fixed. |
+| **localhost** | `18080`, `27020`, `27021` by default | Internal nginx, WS and TCP listeners. Do not expose these ports publicly. |
 
-All listed ports must be free before the first install. You can choose another unused API port in `1024–65535`, except the internal ports above. Keep `1080` free for Psiphon. The installer does not restrict API access for you.
+All ports must be free before the first install. You can change the API and internal ports in the wizard or with `--node-port`, `--http-port`, `--ws-port` and `--tcp-port`: they must be four distinct free TCP ports in `1024–65535`. Keep `1080` free for Psiphon. The installer does not restrict API access for you.
 
 ### DNS
 
@@ -88,33 +88,14 @@ Both names must resolve **only to IP B**. If you use Cloudflare DNS, select **DN
 > [!NOTE]
 > Both certificate names will appear in public [Certificate Transparency logs](https://letsencrypt.org/docs/ct-logs/). Two subdomains of the same domain are fine.
 
-## Panel setup
-
-**Once for all compatible nodes.** If you do not have a shared Config Profile, run `bash ~/remna-install.sh --profile` and create one from the output. This is a basic template, not an export from the panel. If you already have a compatible profile, reuse it instead of overwriting your routing rules.
-
-**For each node.** Run `bash ~/remna-install.sh --summary`. In **Nodes**, use IP A and the chosen Node Port. Assign the profile, enable both inbounds and grant the appropriate squad access to them. In **Hosts**, assign two hosts to this node:
-
-| Field | WebSocket | TCP |
-| :--- | :--- | :--- |
-| Inbound | `SHARED-WS` | `SHARED-TCP` |
-| Address, SNI, Host | WS hostname | TCP hostname |
-| Port / Security Layer | `443` / `TLS` | `443` / `TLS` |
-| Path | **External path from `--summary`** | Empty |
-| ALPN | `http/1.1` | Empty |
-| Fingerprint | `firefox` | `firefox` |
-| Flow / Allow insecure | Empty / off | Empty / off |
-
-nginx terminates TLS and rewrites the external WS path to `/ws` internally. Both hosts need **TLS** even though the Xray inbounds use `security: none`. The report includes Mux settings for Xray JSON clients. Use **Mux**, not **Sockopt**.
-
-Refresh your subscription after changing the hosts. Test both connections from a client app.
-
 ## Usage
 
 Run these commands on the same node. Use `--help` for the full option list. The script stays at the path you downloaded it to.
 
 | Command | What it checks or displays |
 | :--- | :--- |
-| `bash ~/remna-install.sh --summary` | Saved panel setup table, including the external WS path. |
+| `bash ~/remna-install.sh --summary` | Saved panel setup table, including the selected ports and external WS path. |
+| `bash ~/remna-install.sh --profile` | Basic node JSON. For a custom port pair, add `--ws-port PORT --tcp-port PORT`. |
 | `bash ~/remna-install.sh --check` | Services, DNS, TLS, container egress, ports, WS upgrade, kernel and network queues. `HTTP 101` does not validate the UUID. |
 | `bash ~/remna-install.sh --check-tcp` | TLS and SNI. Paste a TCP link from the subscription to test data transfer over VLESS, or press Enter to skip that step. |
 
@@ -143,7 +124,7 @@ Take a VPS snapshot first. Do not reboot if the boot checks fail. The script ask
 <details>
 <summary><strong>Reruns and automation</strong></summary>
 
-The installer stores its state in `/opt/remna-install`, and Compose and `.env` in `/opt/remnanode`. Reruns reuse saved settings, including the API port and WS path. They do not migrate the node to another address or change its hostnames. Do not delete state to bypass these checks.
+The installer stores its state in `/opt/remna-install`, and Compose and `.env` in `/opt/remnanode`. Reruns reuse saved settings, including all four ports and the WS path. They do not migrate the node to another address or change its hostnames. Do not delete state to bypass these checks.
 
 With `--non-interactive`, supply the settings listed by `--help` and pass `--secret-file` pointing to a mode `600` file containing just the key value. Do not put the key itself on the command line. Optional components are skipped unless requested. The `--no-*` flags do not uninstall existing components.
 
@@ -161,21 +142,28 @@ No. The installer requires two distinct IPv4 addresses and two different names. 
 <details>
 <summary><strong>Why does WS return 404 when the website works?</strong></summary>
 
-A normal browser request to the WS path without an Upgrade header returns 404. Run `--check`: a successful WebSocket upgrade returns `101`. If it fails, compare the external path with `--summary` and check that `SHARED-WS` uses `/ws` internally.
+A normal browser request to the WS path without an Upgrade header returns 404. Run `--check`: a successful WebSocket upgrade returns `101`. If it fails, compare the external path with `--summary` and check that the WS profile inbound uses `/ws` internally.
+
+</details>
+
+<details>
+<summary><strong>Can I choose different ports?</strong></summary>
+
+Yes. The wizard asks for the API port (`2112`), internal nginx HTTP port (`18080`), WebSocket (`27020`) and TCP (`27021`); Enter keeps the default. For unattended runs use `--node-port`, `--http-port`, `--ws-port` and `--tcp-port`. All four ports must be free and distinct. WS and TCP ports belong to the Xray profile, so nodes sharing one profile must use the same pair. API and HTTP ports can be chosen independently per node.
 
 </details>
 
 <details>
 <summary><strong>WS works but TCP does not. What should I check?</strong></summary>
 
-Enable TLS on the TCP host, set SNI to the TCP hostname, leave Flow empty and grant the squad access to `SHARED-TCP`. Without the correct SNI, nginx sends the connection to HTTP instead of the TCP inbound. Run `--check-tcp` with a current link.
+Compare the TCP settings from `--summary` with the node settings in the panel, then run `--check-tcp` with a current link.
 
 </details>
 
 <details>
 <summary><strong>What is the difference between --profile and --only profile?</strong></summary>
 
-`--profile` just prints JSON. `--only profile` **migrates an older installation managed by this script**. It recreates the node, mounts the log directory and changes WS forwarding. Prepare the profile in the panel first. After migration, assign it and update host bindings. WS will be unavailable until then. Fresh installations do not need this step.
+`--profile` just prints the basic JSON. Use `--ws-port` and `--tcp-port` for a custom port pair. `--only profile` **migrates an older installation managed by this script**. It recreates the node, mounts the log directory and changes WS forwarding. Panel setup is not part of the public documentation. Fresh installations do not need this step.
 
 </details>
 
