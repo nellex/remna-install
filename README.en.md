@@ -101,7 +101,7 @@ Run these commands on the same node. Use `--help` for the full option list. The 
 | :--- | :--- |
 | `bash ~/remna-install.sh --summary` | Saved panel setup table, including the selected ports and external WS path. |
 | `bash ~/remna-install.sh --profile` | Basic node JSON. For a custom port pair, add `--ws-port PORT --tcp-port PORT`. |
-| `bash ~/remna-install.sh --check` | Services, DNS, TLS, container egress, ports, WS upgrade, kernel and network queues. `HTTP 101` does not validate the UUID. |
+| `bash ~/remna-install.sh --check` | Services, DNS, TLS, container egress, ports, WS upgrade, active Xray outbounds, kernel and network queues. `HTTP 101` does not validate the UUID. |
 | `bash ~/remna-install.sh --check-tcp` | TLS and SNI. Paste a TCP link from the subscription to test data transfer over VLESS, or press Enter to skip that step. |
 
 ### Converting from one IPv4 to two
@@ -125,7 +125,9 @@ Select a component during installation or run **one** of the following commands 
 | Network | `bash ~/remna-install.sh --only optimize` | BBR and `fq` where supported, buffers, limits and log settings. Add `--zram` for compressed swap on VPS instances with up to 2 GiB of RAM and no configured swap. |
 | Kernel | `bash ~/remna-install.sh --only xanmod` | XanMod LTS from a temporary APT source. An optional final step, not required for a standard installation. If XanMod publishes no packages for your Debian/Ubuntu release, the step stops with a message. |
 
-**Adding an outbound does not reroute all traffic.** `DIRECT` via IP A is the default. Restart Xray from the panel after changing local outbounds. Place rules for `warp-out` or `psiphon-out` **before** the final `DIRECT` rule in the server profile. Requests matching an unavailable outbound are blocked. Never copy `xray-local` into the panel.
+**Adding an outbound does not reroute all traffic.** `DIRECT` via IP A is the default. Place rules for `warp-out` or `psiphon-out` **before** the final `DIRECT` rule in the server profile. Requests matching an unavailable outbound are blocked. Never copy `xray-local` into the panel.
+
+If Xray is already running, the installer replaces `blackhole` placeholders without restarting it. If no profile is assigned yet, Xray will load the outbounds on startup. `--check` compares the running outbounds with local settings without making changes. To repair a stale placeholder on an older installation, run `--only warp` or `--only psiphon` with the updated script. If the same tag already has a different live outbound, review its settings before restarting Xray from the panel to replace it.
 
 <details>
 <summary><strong>Before installing XanMod</strong></summary>

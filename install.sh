@@ -103,6 +103,8 @@ SECRET_KEY и ссылка VLESS видны при вводе. Не включа
 Клиентские порты 80/443 не меняются. Выбранные порты сохраняются при установке.
 Правила для warp-out и psiphon-out (TCP) задаются в панели. Если выхода на VPS нет,
 трафик по такому правилу блокируется. Каталог xray-local не передавайте в панель.
+Установка и --only warp/psiphon заменяют заглушки в работающем Xray без перезапуска.
+Если Xray ещё не запущен, выходы загрузятся с профилем. --check только проверяет их.
 Перезагрузка — только по явному подтверждению в терминале.
 
 Только новый Debian 12/13 или Ubuntu 22.04+ amd64 или повторный запуск этой установки.
@@ -1136,7 +1138,7 @@ verify_psiphon() {
     local gateway=$1 observed
     systemctl is-active --quiet vps-psiphon.service
     systemctl is-active --quiet vps-psiphon-watchdog.timer
-    [[ $(node_gateway) == "$gateway" ]] || die 'шлюз изменился: повторите --only psiphon, затем перезапустите Xray из панели'
+    [[ $(node_gateway) == "$gateway" ]] || die 'шлюз изменился: повторите --only psiphon и проверьте выход через --check'
     [[ $(ss -H -ltn 'sport = :1080' | awk '{print $4}') == "$gateway:1080" ]] ||
         die 'ожидался только приватный слушатель Psiphon на порту 1080'
     observed=$(socks_fetch "$gateway:1080" https://checkip.amazonaws.com)
@@ -1245,9 +1247,109 @@ sync_local_outbounds() (
             : > "$WORK_DIR/added.outbounds"
         fi
         mv -f "$stage/$LOCAL_OUTBOUNDS" "$dir/$LOCAL_OUTBOUNDS"
-        log 'Локальные выходы сохранены на VPS. Для их применения перезапустите Xray из панели.'
+        log 'Локальные выходы сохранены на VPS.'
     fi
 )
+
+# RemnaNode may start Xray before the tail file exists. Reconcile even when
+# the file is unchanged: a previous run may have only published it to disk.
+reconcile_outbounds() {
+    local action=$1 state
+    [[ -n $WARP_JSON || -n $SOCKS_GATEWAY ]] || return 0
+    if [[ $action == apply ]]; then
+        state=$(docker exec remnanode /command/s6-svstat -o up,exitcode,signum /run/service/xray)
+        case $state in
+            'true '*) ;;
+            'false 0 -1'|'false -1 -1')
+                log 'Xray не запущен. Выходы загрузятся при старте с профилем панели. Затем выполните --check.'
+                return ;;
+            *) die "Xray не работает (s6: $state). Проверьте профиль и журнал RemnaNode." ;;
+        esac
+    fi
+
+    # Keep the API socket, lso response and WireGuard keys inside the container.
+    # The pinned Xray rejects routes to a missing tag during rmo -> ado, never DIRECT.
+    docker exec -i -e PATH=/command:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin remnanode \
+        /command/with-contenv node - "$action" "$LOCAL_CONFIG/$LOCAL_OUTBOUNDS" <<'JS' ||
+const { spawnSync } = require('node:child_process');
+const { readFileSync } = require('node:fs');
+const [action, file] = process.argv.slice(2);
+const socket = process.env.XTLS_API_SOCKET_PATH;
+if (!socket) process.exit(1);
+
+function api(command, args = [], input) {
+    return spawnSync('xray', ['api', command, `--server=unix-abstract:${socket}`, '--timeout=5', ...args],
+        { input, encoding: 'utf8', timeout: 7000, stdio: ['pipe', 'pipe', 'ignore'] });
+}
+function outbounds(json) {
+    // JSON.parse errors can contain part of the input. Never print it.
+    let data;
+    try { data = JSON.parse(json); } catch { process.exit(1); }
+    if (!Array.isArray(data?.outbounds)) process.exit(1);
+    return data.outbounds;
+}
+function list() {
+    const result = api('lso');
+    if (result.status !== 0) {
+        console.error('Не удалось прочитать список выходов через локальный API Xray.');
+        process.exit(1);
+    }
+    return new Map(outbounds(result.stdout).map(o => [o.tag, o.proxySettings]));
+}
+function update(command, outbound) {
+    return api(command, ['stdin:'], JSON.stringify({outbounds: [outbound]})).status === 0;
+}
+function matches({tag, settings}, active) {
+    if (tag === 'psiphon-out') {
+        return active?._TypedMessage_ === 'xray.proxy.socks.ClientConfig' &&
+            active.server?.address === settings.address && active.server.port === settings.port;
+    }
+    // Xray returns WireGuard keys in hex, wgcf supplies base64.
+    const hex = key => Buffer.from(key, 'base64').toString('hex');
+    return active?._TypedMessage_ === 'xray.proxy.wireguard.DeviceConfig' &&
+        active.secretKey === hex(settings.secretKey) && active.mtu === settings.mtu &&
+        active.noKernelTun === settings.noKernelTun && active.peers?.length === 1 &&
+        active.peers[0].publicKey === hex(settings.peers[0].publicKey) &&
+        active.peers[0].endpoint === settings.peers[0].endpoint &&
+        active.peers[0].keepAlive === String(settings.peers[0].keepAlive) &&
+        active.endpoint?.length === settings.address.length &&
+        settings.address.every((ip, i) => active.endpoint[i] === ip);
+}
+
+const wanted = outbounds(readFileSync(file, 'utf8'));
+let live = list();
+let changed = false;
+for (const outbound of wanted) {
+    const {tag, protocol} = outbound;
+    if (!(tag === 'warp-out' && protocol === 'wireguard' || tag === 'psiphon-out' && protocol === 'socks')) process.exit(1);
+    if (action !== 'apply') continue;
+    // Never evict a real handler or open a second tunnel with the same key.
+    if (live.has(tag) && live.get(tag)?._TypedMessage_ !== 'xray.proxy.blackhole.Config') continue;
+    changed = true;
+    // On timeout the removal may already have succeeded. Recheck before adding.
+    if (live.has(tag) && !update('rmo', {tag}) && list().has(tag)) continue;
+    if (!update('ado', outbound)) {
+        // If another process already installed this tag, ado cannot overwrite it.
+        if (!update('ado', {tag, protocol: 'blackhole'})) console.error(`${tag}: проверяю состояние после ошибки загрузки.`);
+    }
+}
+if (changed) live = list();
+for (const outbound of wanted) {
+    const {tag, protocol} = outbound;
+    const active = live.get(tag);
+    if (matches(outbound, active)) {
+        console.log(`Xray: ${tag} → ${protocol} (активен)`);
+    } else {
+        const hint = !active || active._TypedMessage_ === 'xray.proxy.blackhole.Config'
+            ? `Повторите --only ${tag.split('-')[0]}.`
+            : 'Другой действующий выход не заменён. Сверьте настройки и перезапустите Xray из панели.';
+        console.error(`Xray: ${tag} не соответствует локальной конфигурации. ${hint}`);
+        process.exitCode = 1;
+    }
+}
+JS
+        die 'Не удалось подтвердить локальные выходы работающего Xray. Проверьте профиль и журнал RemnaNode.'
+}
 
 save_panel() {
     local profile=$WORK_DIR/xray-profile.json report=$WORK_DIR/panel-summary.md
@@ -1621,6 +1723,7 @@ upgrade_node() {
     deploy_node
     log "Каталог /var/log/remnanode доступен в контейнере. На VPS: $NODE_DIR/logs. Порт API: $NODE_PORT."
     if [[ $ONLY == profile ]]; then
+        reconcile_outbounds apply
         cat "$STATE_DIR/panel-summary.md"
     else
         printf 'Примените профиль заново в панели, затем запустите --check для проверки процесса Xray.\n'
@@ -2246,6 +2349,7 @@ run_components() {
     fi
     if [[ $MODE == install || ( ${#FAILED[@]} == 0 && ( $ONLY == warp || $ONLY == psiphon ) ) ]]; then
         save_panel
+        reconcile_outbounds apply
     else
         verify_profile "$STATE_DIR/xray-profile.json"
     fi
@@ -2434,6 +2538,7 @@ check_node() {
         if [[ -f $exits ]]; then
             render_local_outbounds > "$WORK_DIR/expected-outbounds.json"
             cmp -s "$WORK_DIR/expected-outbounds.json" "$exits" || die 'Локальные выходы расходятся с сохранёнными настройками. Проверьте xray-local.'
+            reconcile_outbounds check
         elif ((shared_profile)); then
             die 'Нет файла локальных выходов. Восстановите его через --only profile.'
         fi
@@ -2450,9 +2555,7 @@ check_node() {
     if [[ -n $SOCKS_GATEWAY ]]; then verify_psiphon "$SOCKS_GATEWAY"; fi
     # Do not bring up a second tunnel with the live device key: WireGuard roaming
     # could redirect traffic away from the Xray instance managed by the panel.
-    if [[ -n $WARP_JSON ]]; then
-        log 'WARP: профиль проверен Xray. Проверяйте трафик через правило warp-out в панели.'
-    elif [[ -s $STATE_DIR/wgcf-account.toml ]]; then
+    if [[ -z $WARP_JSON && -s $STATE_DIR/wgcf-account.toml ]]; then
         warn 'WARP: регистрация сохранена, но выход не активирован. После перехода на общий профиль повторите --only warp.'
     fi
     if [[ -s $STATE_DIR/xanmod.kernel ]]; then
@@ -2626,6 +2729,7 @@ install_node() {
             die 'Сначала выполните --only profile и назначьте общий профиль в панели. Порт и внешний путь WS сохранятся.'
         fi
     fi
+    if [[ $ONLY == warp || $ONLY == psiphon ]]; then check_local_mount; fi
     select_components
     if [[ $MODE == install ]]; then
         PHASE=preflight
