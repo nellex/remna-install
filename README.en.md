@@ -61,7 +61,7 @@ Open `node-preview/panel-summary.md`. Pick a new directory name for each run. Us
 | Resource | Requirements |
 | :--- | :--- |
 | VPS | Fresh **Debian 12 (bookworm), Debian 13 (trixie)** or **Ubuntu 22.04 or newer** (including interim releases), `amd64`, systemd, Bash, `curl`, `iproute2`, `flock` and `root` access. No existing third-party nginx or RemnaNode installation. |
-| Network | One public IPv4 on the interface for `single`, or two distinct public IPv4 addresses on the same interface for `dual`. IP A must already be configured. In `dual`, your provider must assign IP B and supply its prefix if it is not on the interface yet. In `single`, the prefix is read from the configured interface. |
+| Network | One public IPv4 for `single` or two distinct addresses for `dual`. IP A and its gateway must already be configured. If the provider gives IP B its own NIC, the OS must already have assigned IP B to it. Otherwise the installer adds IP B to A's NIC using the supplied prefix. |
 | Panel | A running Remnawave panel and a node `SECRET_KEY`. No panel API token is required. |
 | Outbound access | Working DNS and APT, access to GitHub, the Docker registry, Let's Encrypt and external IP check services. |
 
@@ -83,6 +83,10 @@ All ports must be free before the first install. You can change the API and inte
 
 ### DNS
 
+During installation the script queries each resolver directly and configures **`8.8.8.8` → `1.1.1.1`** on the VPS. A single failure produces a warning. If both are unavailable, it leaves DNS untouched. If system resolution breaks after a change, it rolls the change back. This does not change client or Xray profile DNS.
+
+With `systemd-resolved` it uses a `90-remna-install.conf` drop-in and the `~.` route. After a failure, the service may continue using the secondary server. For a regular `/etc/resolv.conf`, the original is backed up to `/opt/remna-install/resolv.conf.original`. Check third-party DNS managers before installation.
+
 Both names must resolve **only to the public client IPv4**: IP B in `dual` mode or the single IP A in `single` mode. If you use Cloudflare DNS, select **DNS only**. Remove `AAAA` records for these two names.
 
 | Example name | Type | Value |
@@ -101,12 +105,14 @@ Run these commands on the same node. Use `--help` for the full option list. The 
 | :--- | :--- |
 | `bash ~/remna-install.sh --summary` | Saved panel setup table, including the selected ports and external WS path. |
 | `bash ~/remna-install.sh --profile` | Basic node JSON. For a custom port pair, add `--ws-port PORT --tcp-port PORT`. |
-| `bash ~/remna-install.sh --check` | Services, DNS, TLS, container egress, ports, WS upgrade, active Xray outbounds, kernel and network queues. `HTTP 101` does not validate the UUID. |
+| `bash ~/remna-install.sh --check` | Routes on both NICs, DNS servers and their order, hostnames, services, TLS, container egress, ports, WS upgrade, active Xray outbounds, kernel and network queues. `HTTP 101` does not validate the UUID. |
 | `bash ~/remna-install.sh --check-tcp` | TLS and SNI. Paste a TCP link from the subscription to test data transfer over VLESS, or press Enter to skip that step. |
 
 ### Converting from one IPv4 to two
 
-When a second IPv4 is available and the single-IP node should move to separate client and management addresses, first point the A records of **both** hostnames at the new IP B, then run:
+Check `ip -br -4 addr` first. If your provider added a second NIC for IP B, make sure the address is already on that NIC. Connect over SSH **to IP A**, not IP B, and open your provider's recovery console.
+
+Point the A records of **both** hostnames at the new IP B, then run:
 
 ```bash
 bash ~/remna-install.sh --only second-ip --client-ip 192.0.2.20 --client-prefix 24
@@ -114,12 +120,28 @@ bash ~/remna-install.sh --only second-ip --client-ip 192.0.2.20 --client-prefix 
 
 Without `--client-prefix`, the command succeeds only when IP B is already configured on the interface with the same prefix. Open TCP `80`/`443` for the new IP B in your provider's firewall beforehand and lower the DNS TTL if possible: after the switch the old IP no longer serves client ports. The script checks DNS, adds IP B, moves nginx to `IP B:80/443`, then checks TLS, the API and WebSocket. RemnaNode is not recreated. On failure before settings are committed, it restores the previous nginx configuration, removes the added IP and `remna-address` unit and reports the rollback; if DNS already pointed at the new address, switch the A records back to the old IP A. After a successful conversion, run `--check`.
 
+### Two network interfaces
+
+On a fresh `dual` install or during `--only second-ip`, the installer identifies NICs by their IP addresses, not by names such as `eth0` or `eth1`. It leaves working routes alone and prompts before fixing an incorrect setup. For unattended installs, explicitly allow routing changes with `--configure-routing`. For an existing `dual` node with two NICs, run:
+
+```bash
+bash ~/remna-install.sh --only routing
+```
+
+- A keeps the main default route. Replies from IP B use B's gateway in a separate table, even if both NICs share a gateway. If B's gateway is unknown and the subnets differ, supply the provider's gateway with `--client-gateway IPv4`.
+- Supported configurations are static IPv4 with **Netplan and networkd** (one YAML file) or **ifupdown** (`auto` and `inet static`). The installer stops on conflicting tables `1050`/`1058`, priorities `1058`/`1060` or ambiguous layouts. Configure DHCP or custom policies in the OS beforehand.
+- The installer backs up the original file to `/opt/remna-install/routing-*/original` and arms a three-minute rollback timer. It checks both route selections and the host's public IP. Failed migration checks roll back the current transaction. Fresh installs commit the network separately before installing the node.
+
+> [!WARNING]
+> Routing changes can interrupt SSH. For `50-cloud-init` and `50-cloud-init.yaml`, the installer disables cloud-init network rewrites. Keep the provider console available. SSH and firewall settings are not changed: if SSH listens on all addresses, restrict access on IP B separately.
+
 ### Optional components
 
 Select a component during installation or run **one** of the following commands later. These commands **change settings**. Plan for a brief interruption: applying limits or adding mounts can recreate the container.
 
 | Component | On an installed node | Effect |
 | :--- | :--- | :--- |
+| System DNS | `bash ~/remna-install.sh --only dns` | Test and persist `8.8.8.8` followed by `1.1.1.1` without recreating the node. |
 | WARP | `bash ~/remna-install.sh --only warp` | WireGuard in Xray. Registration via [wgcf](https://github.com/ViRb3/wgcf) implies acceptance of [Cloudflare's terms](https://www.cloudflare.com/application/terms/). |
 | Psiphon | `bash ~/remna-install.sh --only psiphon` | [Private SOCKS5](https://github.com/Chara-Freedom/vps-psiphon) on the Docker gateway. Requires `/dev/net/tun`. Use TCP in Xray rules. |
 | Network | `bash ~/remna-install.sh --only optimize` | BBR and `fq` where supported, buffers, limits and log settings. Add `--zram` for compressed swap on VPS instances with up to 2 GiB of RAM and no configured swap. |
