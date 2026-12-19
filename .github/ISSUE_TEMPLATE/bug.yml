@@ -24,8 +24,8 @@ body:
     id: environment
     attributes:
       label: Система и версия скрипта / System and script revision
-      description: Версия Debian, архитектура, виртуализация, дата скачивания или коммит. / Debian version, architecture, virtualization, download date or commit.
-      placeholder: Debian 13 · amd64 · KVM · main (YYYY-MM-DD)
+      description: Версия Debian или Ubuntu, архитектура, виртуализация, дата скачивания или коммит. / Debian or Ubuntu version, architecture, virtualization, download date or commit.
+      placeholder: Ubuntu 24.04 · amd64 · KVM · main (YYYY-MM-DD)
     validations:
       required: true
   - type: textarea

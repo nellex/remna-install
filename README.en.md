@@ -1,5 +1,5 @@
 <p align="center">
-  <img src=".github/assets/banner.svg" width="100%" alt="remna-install — Remnawave Node installer for Debian 13 amd64 with two IPv4 addresses" />
+  <img src=".github/assets/banner.svg" width="100%" alt="remna-install — Remnawave Node installer for Debian 12/13 and Ubuntu 22.04+ amd64 with one or two IPv4 addresses" />
 </p>
 
 <p align="center">
@@ -13,13 +13,16 @@
   <a href="#faq">FAQ</a>
 </p>
 
-**remna-install** connects a dedicated VPS to an existing [Remnawave panel](https://docs.rw/overview/quick-start). One address handles management and outbound traffic, the other accepts clients. WebSocket and TCP share port `443` on separate hostnames.
+**remna-install** connects a dedicated VPS to an existing [Remnawave panel](https://docs.rw/overview/quick-start). Two network modes are available:
 
-The script installs RemnaNode in Docker, configures nginx, issues a single Let's Encrypt certificate for both names and enables automatic renewal. It does not install a panel or subscription page. The interactive prompts are in Russian.
+- **`single`** — one public IPv4 handles the panel API, client `80`/`443` and the `DIRECT` egress. Suitable for VPS instances with only one address.
+- **`dual`** — IP A handles the API and egress, while a separate IP B accepts clients. A single-IP installation can later be safely converted to dual with `--only second-ip`.
+
+WebSocket and TCP share port `443` on separate hostnames. The script installs RemnaNode in Docker, configures nginx, issues a single Let's Encrypt certificate for both names and enables automatic renewal. It does not install a panel or subscription page. The interactive prompts are in Russian.
 
 ## Quick start
 
-Prepare [two IPv4 addresses and DNS](#requirements) on a **fresh node VPS**, not the panel server. Run as `root`:
+Prepare [IPv4 and DNS](#requirements) on a **fresh node VPS**, not the panel server. Run as `root`:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/nellex/remna-install/main/install.sh -o ~/remna-install.sh &&
@@ -28,7 +31,7 @@ bash ~/remna-install.sh
 
 This saves the [installer](install.sh) from `main` as `~/remna-install.sh`. To inspect it first, run just the first line without `&&`.
 
-1. Enter the node name, confirm **IP A**, then enter **IP B** and its prefix if prompted. Set four ports: RemnaNode API (`2112` by default), internal nginx HTTP (`18080`), WebSocket (`27020`) and TCP (`27021`). Press Enter to keep a default. Nodes sharing a profile must use the same WS and TCP ports.
+1. Choose the network mode: `1` for one IPv4 (`single`), `2` for two IPv4 addresses (`dual`, the default). Enter the node name and confirm **IP A**. In `dual` mode, also enter **IP B** and its prefix if prompted. Set four ports: RemnaNode API (`2112` by default), internal nginx HTTP (`18080`), WebSocket (`27020`) and TCP (`27021`). Press Enter to keep a default. Nodes sharing a profile must use the same WS and TCP ports.
 2. Provide both hostnames without `https://` and a Let's Encrypt email address. Choose [optional components](#optional-components) and paste the node's `SECRET_KEY` value from the panel without quotes or the `SECRET_KEY=` prefix.
 3. At the end, the installer prints the parameter table for the panel. Once the node is configured in the panel, run `bash ~/remna-install.sh --check`.
 
@@ -38,11 +41,11 @@ This saves the [installer](install.sh) from `main` as `~/remna-install.sh`. To i
 <details>
 <summary><strong>Preview the configuration without installing anything</strong></summary>
 
-After downloading the script, use `--render` to create a **new** directory with nginx and Compose files and a panel setup table. This mode needs no root privileges, network access or node key. It does not change services. The addresses below are reserved for documentation.
+After downloading the script, use `--render` to create a **new** directory with nginx and Compose files and a panel setup table. This mode needs no root privileges, network access or node key. It does not change services. The addresses below are reserved for documentation. For `single`, add `--ip-mode single` and omit `--client-ip`; in `--non-interactive`, omitting `--ip-mode` selects `dual` when a separate `--client-ip` is supplied and `single` otherwise.
 
 ```bash
 bash ~/remna-install.sh --render ./node-preview \
-  --name node01 --mgmt-ip 192.0.2.10 --client-ip 192.0.2.20 \
+  --name node01 --ip-mode dual --mgmt-ip 192.0.2.10 --client-ip 192.0.2.20 \
   --client-prefix 32 --interface eth0 \
   --node-port 2112 --http-port 18080 --ws-port 27020 --tcp-port 27021 \
   --ws-domain ws.example.com --tcp-domain tcp.example.com \
@@ -57,33 +60,35 @@ Open `node-preview/panel-summary.md`. Pick a new directory name for each run. Us
 
 | Resource | Requirements |
 | :--- | :--- |
-| VPS | Fresh **Debian 13 (trixie), amd64**, systemd, Bash, `curl`, `iproute2`, `flock` and `root` access. No existing third-party nginx or RemnaNode installation. |
-| Network | Two distinct public IPv4 addresses on the **same interface**. IP A must already be configured. Your provider must assign IP B and supply its prefix if it is not on the interface yet. |
+| VPS | Fresh **Debian 12 (bookworm), Debian 13 (trixie)** or **Ubuntu 22.04 or newer** (including interim releases), `amd64`, systemd, Bash, `curl`, `iproute2`, `flock` and `root` access. No existing third-party nginx or RemnaNode installation. |
+| Network | One public IPv4 on the interface for `single`, or two distinct public IPv4 addresses on the same interface for `dual`. IP A must already be configured. In `dual`, your provider must assign IP B and supply its prefix if it is not on the interface yet. In `single`, the prefix is read from the configured interface. |
 | Panel | A running Remnawave panel and a node `SECRET_KEY`. No panel API token is required. |
 | Outbound access | Working DNS and APT, access to GitHub, the Docker registry, Let's Encrypt and external IP check services. |
 
 ### Addresses and ports
 
 <p align="center">
-  <img src=".github/assets/routes.svg" width="100%" alt="The panel uses IP A for the RemnaNode API. On IP B, nginx terminates TLS and forwards WS and TCP to Xray. DIRECT exits via IP A." />
+  <img src=".github/assets/routes.svg" width="100%" alt="Dual mode: the panel uses IP A for the RemnaNode API. On IP B, nginx terminates TLS and forwards WS and TCP to Xray. DIRECT exits via IP A." />
 </p>
+
+The diagram above shows `dual` mode. In `single` mode, IP A and IP B are the same public address, and it also serves client ports `80`/`443`.
 
 | Bind address | TCP ports | Access |
 | :--- | :--- | :--- |
 | **IP A** | `2112` by default | Panel only. Restrict the API port to the panel's IP in your provider's firewall. |
-| **IP B** | `80`, `443` | Public: HTTP-01 for certificate issuance and renewal, TLS for clients. These two ports are fixed. |
+| **IP B** (the same as IP A in `single`) | `80`, `443` | Public: HTTP-01 for certificate issuance and renewal, TLS for clients. These two ports are fixed. |
 | **localhost** | `18080`, `27020`, `27021` by default | Internal nginx, WS and TCP listeners. Do not expose these ports publicly. |
 
 All ports must be free before the first install. You can change the API and internal ports in the wizard or with `--node-port`, `--http-port`, `--ws-port` and `--tcp-port`: they must be four distinct free TCP ports in `1024–65535`. Keep `1080` free for Psiphon. The installer does not restrict API access for you.
 
 ### DNS
 
-Both names must resolve **only to IP B**. If you use Cloudflare DNS, select **DNS only**. Remove `AAAA` records for these two names.
+Both names must resolve **only to the public client IPv4**: IP B in `dual` mode or the single IP A in `single` mode. If you use Cloudflare DNS, select **DNS only**. Remove `AAAA` records for these two names.
 
 | Example name | Type | Value |
 | :--- | :---: | :--- |
-| `ws.example.com` | A | `192.0.2.20` (IP B) |
-| `tcp.example.com` | A | `192.0.2.20` (IP B) |
+| `ws.example.com` | A | `192.0.2.20` (IP B in `dual`) or `192.0.2.10` (single IP in `single`) |
+| `tcp.example.com` | A | `192.0.2.20` (IP B in `dual`) or `192.0.2.10` (single IP in `single`) |
 
 > [!NOTE]
 > Both certificate names will appear in public [Certificate Transparency logs](https://letsencrypt.org/docs/ct-logs/). Two subdomains of the same domain are fine.
@@ -99,6 +104,16 @@ Run these commands on the same node. Use `--help` for the full option list. The 
 | `bash ~/remna-install.sh --check` | Services, DNS, TLS, container egress, ports, WS upgrade, kernel and network queues. `HTTP 101` does not validate the UUID. |
 | `bash ~/remna-install.sh --check-tcp` | TLS and SNI. Paste a TCP link from the subscription to test data transfer over VLESS, or press Enter to skip that step. |
 
+### Converting from one IPv4 to two
+
+When a second IPv4 is available and the single-IP node should move to separate client and management addresses, first point the A records of **both** hostnames at the new IP B, then run:
+
+```bash
+bash ~/remna-install.sh --only second-ip --client-ip 192.0.2.20 --client-prefix 24
+```
+
+Without `--client-prefix`, the command succeeds only when IP B is already configured on the interface with the same prefix. Open TCP `80`/`443` for the new IP B in your provider's firewall beforehand and lower the DNS TTL if possible: after the switch the old IP no longer serves client ports. The script checks DNS, adds IP B, moves nginx to `IP B:80/443`, then checks TLS, the API and WebSocket. RemnaNode is not recreated. On failure before settings are committed, it restores the previous nginx configuration, removes the added IP and `remna-address` unit and reports the rollback; if DNS already pointed at the new address, switch the A records back to the old IP A. After a successful conversion, run `--check`.
+
 ### Optional components
 
 Select a component during installation or run **one** of the following commands later. These commands **change settings**. Plan for a brief interruption: applying limits or adding mounts can recreate the container.
@@ -108,7 +123,7 @@ Select a component during installation or run **one** of the following commands 
 | WARP | `bash ~/remna-install.sh --only warp` | WireGuard in Xray. Registration via [wgcf](https://github.com/ViRb3/wgcf) implies acceptance of [Cloudflare's terms](https://www.cloudflare.com/application/terms/). |
 | Psiphon | `bash ~/remna-install.sh --only psiphon` | [Private SOCKS5](https://github.com/Chara-Freedom/vps-psiphon) on the Docker gateway. Requires `/dev/net/tun`. Use TCP in Xray rules. |
 | Network | `bash ~/remna-install.sh --only optimize` | BBR and `fq` where supported, buffers, limits and log settings. Add `--zram` for compressed swap on VPS instances with up to 2 GiB of RAM and no configured swap. |
-| Kernel | `bash ~/remna-install.sh --only xanmod` | XanMod LTS from a temporary APT source. An optional final step, not required for a standard installation. |
+| Kernel | `bash ~/remna-install.sh --only xanmod` | XanMod LTS from a temporary APT source. An optional final step, not required for a standard installation. If XanMod publishes no packages for your Debian/Ubuntu release, the step stops with a message. |
 
 **Adding an outbound does not reroute all traffic.** `DIRECT` via IP A is the default. Restart Xray from the panel after changing local outbounds. Place rules for `warp-out` or `psiphon-out` **before** the final `DIRECT` rule in the server profile. Requests matching an unavailable outbound are blocked. Never copy `xray-local` into the panel.
 
@@ -135,7 +150,7 @@ With `--non-interactive`, supply the settings listed by `--help` and pass `--sec
 <details>
 <summary><strong>Can I use one IP or one hostname?</strong></summary>
 
-No. The installer requires two distinct IPv4 addresses and two different names. If DNS validation fails, compare the A records with IP B, check for AAAA records and allow time for propagation. For HTTP-01 errors, check that TCP port 80 on IP B is reachable from the internet.
+One IPv4 is supported: choose `single` mode, where the API, client `80`/`443` and egress share one address. One hostname is still not enough: two distinct names are required for WS and TCP. `dual` mode requires two distinct IPv4 addresses. If DNS validation fails, compare the A records with the expected client address (IP B, or the single IP in `single` mode), check for AAAA records and allow time for propagation. For HTTP-01 errors, check that TCP port 80 on that address is reachable from the internet.
 
 </details>
 

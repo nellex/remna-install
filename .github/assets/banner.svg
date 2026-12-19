@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1200 324" width="1200" height="324" role="img" aria-labelledby="title desc">
   <title id="title">remna-install</title>
-  <desc id="desc">Remnawave Node installer for Debian 13 amd64. Two IPv4 addresses, one server.</desc>
+  <desc id="desc">Remnawave Node installer for Debian 12/13 and Ubuntu 22.04+ amd64. One or two IPv4 addresses, one server.</desc>
   <defs>
     <clipPath id="frame"><rect width="1200" height="324" rx="24"/></clipPath>
     <radialGradient id="sky" cx="78%" cy="38%" r="76%">
@@ -75,10 +75,10 @@
         </g>
       </g>
       <g transform="translate(54 238)" font-size="20" letter-spacing=".6" fill="#d9edf1">
-        <g fill="#112f40" stroke="#36586a"><rect width="163" height="40" rx="8"/><rect x="176" width="120" height="40" rx="8"/><rect x="309" width="151" height="40" rx="8"/></g>
-        <g stroke="#74ecd3" fill="none" stroke-width="2"><path d="M16 12h17v6H16zM16 22h17v6H16zM194 13h14v14h-14zM198 10v3m6-3v3m-6 14v3m6-3v3m-13-13h3m-3 6h3m14-6h3m-3 6h3"/></g>
-        <path d="M326 20h8m0-7v14m0-14h7m-7 14h7" stroke="#ffb978" stroke-width="2" fill="none"/><g fill="#ffb978"><circle cx="326" cy="20" r="3"/><circle cx="341" cy="13" r="3"/><circle cx="341" cy="27" r="3"/></g>
-        <text x="46" y="27">Debian 13</text><text x="224" y="27">amd64</text><text x="355" y="27">2 × IPv4</text>
+        <g fill="#112f40" stroke="#36586a"><rect width="255" height="40" rx="8"/><rect x="267" width="120" height="40" rx="8"/><rect x="400" width="183" height="40" rx="8"/></g>
+        <g stroke="#74ecd3" fill="none" stroke-width="2"><path d="M16 12h17v6H16zM16 22h17v6H16zM285 13h14v14h-14zM289 10v3m6-3v3m-6 14v3m6-3v3m-13-13h3m-3 6h3m14-6h3m-3 6h3"/></g>
+        <path d="M417 20h8m0-7v14m0-14h7m-7 14h7" stroke="#ffb978" stroke-width="2" fill="none"/><g fill="#ffb978"><circle cx="417" cy="20" r="3"/><circle cx="432" cy="13" r="3"/><circle cx="432" cy="27" r="3"/></g>
+        <text x="46" y="27">Debian · Ubuntu</text><text x="315" y="27">amd64</text><text x="446" y="27">1–2 × IPv4</text>
       </g>
     </g>
   </g>
