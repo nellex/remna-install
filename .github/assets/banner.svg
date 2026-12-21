@@ -1,85 +1,124 @@
-<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1200 324" width="1200" height="324" role="img" aria-labelledby="title desc">
-  <title id="title">remna-install</title>
-  <desc id="desc">Remnawave Node installer for Debian 12/13 and Ubuntu 22.04+ amd64. One or two IPv4 addresses, one server.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1200" height="320" viewBox="0 0 1200 320" role="img" aria-labelledby="title desc">
+  <title id="title">remna-install · Remnawave Node installer</title>
+  <desc id="desc">Debian 12/13 and Ubuntu 22.04+ on amd64. A graphite patch panel with mint and orange network leads.</desc>
+  <style>
+    .compact { display: none; }
+    @media (max-width: 576px) {
+      .wide { display: none; }
+      .compact { display: inline; }
+    }
+  </style>
   <defs>
-    <clipPath id="frame"><rect width="1200" height="324" rx="24"/></clipPath>
-    <radialGradient id="sky" cx="78%" cy="38%" r="76%">
-      <stop stop-color="#114052"/><stop offset=".65" stop-color="#0b2230"/><stop offset="1" stop-color="#091b28"/>
-    </radialGradient>
-    <linearGradient id="lid" x2=".65" y2="1">
-      <stop stop-color="#347387"/><stop offset=".52" stop-color="#174256"/><stop offset="1" stop-color="#0d3043"/>
+    <clipPath id="frame"><rect width="1200" height="320" rx="20"/></clipPath>
+    <linearGradient id="metal" x2="0" y2="1">
+      <stop stop-color="#30383e"/><stop offset=".02" stop-color="#252d33"/><stop offset=".65" stop-color="#1a2026"/><stop offset=".98" stop-color="#151b20"/><stop offset="1" stop-color="#090e12"/>
     </linearGradient>
-    <linearGradient id="front" x2="1" y2=".3">
-      <stop stop-color="#18475c"/><stop offset="1" stop-color="#0e2e41"/>
+    <linearGradient id="nickel" x2=".16" y2="1">
+      <stop stop-color="#eef1ec"/><stop offset=".1" stop-color="#adb7bd"/><stop offset=".48" stop-color="#6f7e85"/><stop offset=".9" stop-color="#b7c4c7"/><stop offset="1" stop-color="#536068"/>
     </linearGradient>
-    <pattern id="grid" width="88" height="44" patternUnits="userSpaceOnUse">
-      <path d="M0 0L88 44M0 44L88 0" stroke="#82d9ea" stroke-opacity=".1" fill="none"/>
-      <circle cx="44" cy="22" r="1.6" fill="#82d9ea" opacity=".23"/>
+    <linearGradient id="glass" x2="0" y2="1">
+      <stop stop-color="#e6f6f7" stop-opacity=".76"/><stop offset=".1" stop-color="#abbac3" stop-opacity=".28"/><stop offset=".32" stop-color="#d6eeff" stop-opacity=".42"/><stop offset=".55" stop-color="#637582" stop-opacity=".15"/><stop offset=".84" stop-color="#27323a" stop-opacity=".6"/><stop offset="1" stop-color="#f2ffff" stop-opacity=".5"/>
+    </linearGradient>
+    <linearGradient id="sheath" x2="0" y2="1">
+      <stop stop-color="#06131b" stop-opacity=".2"/><stop offset=".08" stop-color="#fff" stop-opacity=".32"/><stop offset=".21" stop-color="#fff" stop-opacity=".08"/><stop offset=".42" stop-color="#fff" stop-opacity=".26"/><stop offset=".5" stop-color="#fff" stop-opacity="0"/><stop offset=".75" stop-color="#00151f" stop-opacity=".2"/><stop offset=".96" stop-color="#00151f" stop-opacity=".6"/><stop offset="1" stop-color="#fff" stop-opacity=".08"/>
+    </linearGradient>
+    <pattern id="vents" width="20" height="20" patternUnits="userSpaceOnUse">
+      <path d="M2 9h4v4H2zm10-10h4v4h-4z" fill="#354047"/>
+      <path d="M2 8h4v4H2zm10-10h4v4h-4z" fill="#030608"/>
     </pattern>
-    <path id="deck" d="M-139-4L-8-69Q0-73 8-69L139-4Q147 0 139 4L8 69Q0 73-8 69L-139 4Q-147 0-139-4Z"/>
-    <g id="blade" stroke-linejoin="round">
-      <path d="M-143 0v29q0 5 6 8L-8 101Q0 105 8 101L137 37q6-3 6-8V0" fill="#061a29" stroke="#397184" stroke-width="1.5"/>
-      <path d="M-142 1v28q0 5 6 7l128 64q4 2 8 2V70Z" fill="url(#front)"/>
-      <use xlink:href="#deck" fill="url(#lid)" stroke="#63a5b3" stroke-width="2"/>
-      <path d="M-137 8L-8 72Q0 76 8 72L137 8" fill="none" stroke="#8affea" opacity=".55"/>
-      <g transform="translate(-124 19) skewY(26.565)">
-        <rect width="47" height="10" rx="3" fill="#061b2c"/>
-        <path d="M6 5h34" stroke="currentColor" stroke-width="4" stroke-linecap="round"/>
-        <path d="M78 2v8m6-8v8m6-8v8m6-8v8m6-8v8m6-8v8" stroke="#071c2d" stroke-width="3"/>
+    <pattern id="mill" width="7" height="5" patternUnits="userSpaceOnUse">
+      <path d="M0 .5h7M2 2.5h3" stroke="#e8f7ff" opacity=".024"/>
+    </pattern>
+    <g id="bolt">
+      <circle r="10" fill="#485057"/><circle cy="-1" r="10" fill="#090e12"/>
+      <circle cy="-1" r="7" fill="url(#metal)" stroke="#535e63"/>
+      <path d="M-4 2 4-4" stroke="#080c10" stroke-width="2.5"/>
+    </g>
+    <path id="lead-a" d="M1004 90C1106 90 1100 235 1240 235"/>
+    <path id="lead-b" d="M1004 230C1106 230 1100 85 1240 85"/>
+    <g id="rib">
+      <rect x="-2" y="-32" width="13" height="64" rx="4" fill="#05141a" opacity=".5"/>
+      <rect x="1" y="-32" width="9" height="64" rx="3" fill="currentColor"/>
+      <rect x="1" y="-32" width="9" height="64" rx="3" fill="url(#sheath)"/>
+    </g>
+    <g id="jack" stroke-linejoin="round">
+      <rect x="-4" y="-59" width="137" height="123" rx="12" fill="#0d1115" stroke="#354048" stroke-width="2"/>
+      <rect x="2" y="-56" width="125" height="112" rx="7" fill="url(#nickel)"/>
+      <rect x="6" y="-52" width="117" height="104" rx="5" fill="#212a30" stroke="#12171a" stroke-width="2"/>
+      <path d="M11-45H118V45H11Z" fill="#060c0f"/>
+      <path d="M25-52H48M80-52H103M25 52H48M80 52H103" stroke="#79848a" stroke-width="5"/>
+      <path d="M25-53H48M80-53H103M25 53H48M80 53H103" stroke="#121a1f" stroke-width="3"/>
+      <rect x="-42" y="13" width="24" height="11" rx="4" fill="#090e12" stroke="#434c52"/>
+      <rect x="-39" y="16" width="18" height="5" rx="2" fill="currentColor"/>
+      <path d="M22-37H149V37H22Z" fill="#192327"/>
+      <path d="M51-25H70L97-13H148M51 18H67L96 7H148" stroke="#b8763d" stroke-width="5" fill="none"/>
+      <path d="M51-18H70L98-7H148M51 25H68L99 14H148M51-4H140M51 4H140" stroke="#c4d2d1" stroke-width="4" fill="none"/>
+      <path d="M51-11H67L100 2H148M51 11H67L96-1H148" stroke="#238e92" stroke-width="4" fill="none"/>
+      <path d="M25-28h34M25-20h34M25-12h34M25-4h34M25 4h34M25 12h34M25 20h34M25 28h34" stroke="#f6bd61" stroke-width="5"/>
+      <path d="M25-38H146V38H25L18 31V-31Z" fill="url(#glass)" stroke="#9cadb6" stroke-width="2"/>
+      <path d="M23-33H139M23 33H139M32-33V33M64-33V33M70-33V33M114-33V33" stroke="#ecffff" stroke-opacity=".6" stroke-width="2" fill="none"/>
+      <path d="M77-31H96L74 31H71Z" fill="#fff" opacity=".14"/>
+      <path d="M122-38H167L200-26H242V30H200L167 42H122Z" fill="#0a1317" opacity=".66" transform="translate(2 6)"/>
+      <g fill="currentColor">
+        <rect x="166" y="-28" width="78" height="56" rx="5"/>
+        <path id="boot" d="M121-41H164Q170-41 177-38L200-29V29L177 38Q170 41 164 41H121Q116 41 116 36V-36Q116-41 121-41Z"/>
       </g>
-      <g transform="translate(22 72) skewY(-26.565)">
-        <path d="M0 0v11m7-11v11m7-11v11m7-11v11m7-11v11m7-11v11m7-11v11m7-11v11m7-11v11m7-11v11" stroke="#29566a" stroke-width="3"/>
-        <circle cx="88" cy="5" r="3.5" fill="currentColor"/><circle cx="98" cy="5" r="3.5" fill="#426876"/>
-      </g>
+      <use xlink:href="#boot" fill="url(#sheath)"/>
+      <path d="M128-40V40M169-37V37" stroke="#081e20" stroke-width="2" opacity=".28"/>
+      <use xlink:href="#rib" x="199"/><use xlink:href="#rib" x="213"/><use xlink:href="#rib" x="227"/>
+      <path d="M143-10h12m-12 5h12m-12 5h12m-12 5h12m-12 5h12" fill="none" stroke="#000" stroke-width="2" opacity=".25"/>
     </g>
     <path id="n" d="M0 0v-62h15v8q7-10 21-10 23 0 23 27V0H43v-35q0-15-12-15-15 0-15 17V0Z"/>
     <path id="a" fill-rule="evenodd" d="M60 0H45v-8Q38 2 24 2 1 2 1-17q0-17 22-20l21-3q-1-11-13-11-11 0-14 9L3-46q5-18 29-18 28 0 28 25ZM44-29l-16 3q-11 1-11 8 0 8 10 8 17 0 17-16Z"/>
   </defs>
   <g clip-path="url(#frame)">
-    <rect width="1200" height="324" fill="url(#sky)"/>
-    <path d="M595 0H1200V324H595L792 226 756 208 844 164 756 120 792 102Z" fill="url(#grid)"/>
-    <g fill="none" stroke-linejoin="round">
-      <path d="M871 90 779 44V20L719-10M860 106 739 46H622M1060 230l104 52v16l64 32M1051 244l94 47v35" stroke="#367082" stroke-width="2"/>
-      <path d="M844 221 766 260v27l-99 49M858 230l-75 38v27l-80 40M1017 79l80-40V18l65-32M1033 88l80-40V27l60-30" stroke="#5aebcb" stroke-width="3"/>
-      <path d="M870 242l-69 35v27l-61 30M1064 102l78-39h25l46-23" stroke="#ffaf63" stroke-width="3"/>
-      <g stroke-width="3" fill="#0c2737">
-        <circle cx="779" cy="32" r="5" stroke="#488296"/><circle cx="739" cy="46" r="4" stroke="#488296"/>
-        <circle cx="766" cy="268" r="6" stroke="#5aebcb"/><circle cx="1113" cy="42" r="6" stroke="#5aebcb"/>
-        <circle cx="801" cy="300" r="5" stroke="#ffaf63"/><circle cx="1158" cy="63" r="6" stroke="#ffaf63"/>
-      </g>
-    </g>
-    <g transform="translate(960 96)">
-      <use xlink:href="#deck" y="150" fill="#031420" opacity=".76"/>
-      <use xlink:href="#blade" y="96" color="#ffaf63"/>
-      <use xlink:href="#blade" y="48" color="#60f3d5"/>
-      <use xlink:href="#blade" color="#60f3d5"/>
-      <use xlink:href="#deck" transform="scale(.84)" fill="none" stroke="#5db5c4" stroke-width="1.5"/>
-      <path d="M-71 3l45-22 11 28M8 21l47-23" stroke="#7cffdd" stroke-width="12" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
-    </g>
+    <rect width="1200" height="320" fill="#151a1e"/>
+    <rect x="862" width="338" height="320" fill="url(#vents)"/>
+    <rect width="882" height="320" fill="url(#metal)"/>
+    <rect width="882" height="320" fill="url(#mill)"/>
+    <path d="M882 0V320M703 0V320" stroke="#0a0d11" stroke-width="4"/>
+    <path d="M885 0V320M706 0V320M10 3H882" stroke="#fff" stroke-opacity=".15" stroke-width="2"/>
+    <use xlink:href="#bolt" x="24" y="25"/><use xlink:href="#bolt" x="24" y="297"/>
+    <use xlink:href="#bolt" x="680" y="25"/><use xlink:href="#bolt" x="680" y="297"/>
     <g font-family="'SFMono-Regular',Consolas,'Liberation Mono',monospace" font-weight="bold">
-      <g transform="translate(62 66)">
-        <circle r="12" fill="#5df1cb" opacity=".13"/><circle r="5.5" fill="#5df1cb"/>
-        <text x="27" y="6" fill="#cfebf1" font-size="19" letter-spacing="2.8">REMNAWAVE <tspan fill="#6797a7">/</tspan> NODE INSTALLER</text>
+      <g transform="translate(56 58)">
+        <path d="M0 0l11 10L0 20m18-1h14" fill="none" stroke="#57e6c1" stroke-width="5"/>
+        <text class="wide" x="52" y="18" fill="#c6d1d5" font-size="21" letter-spacing="3.4">REMNAWAVE NODE INSTALLER</text>
+        <text class="compact" x="52" y="22" fill="#c6d1d5" font-size="35" letter-spacing="3.4">REMNAWAVE NODE</text>
       </g>
-      <g transform="translate(54 196) scale(.92)" fill="#f5fbfd">
+      <g fill="#f4f5ef" transform="translate(55 201) scale(.8 .96)">
         <path d="M0 0v-62h15v12q6-14 25-13v16Q16-49 16-27V0Z"/>
         <path fill-rule="evenodd" transform="translate(42)" d="M63-26H17q2 15 18 15 10 0 15-9l13 5Q55 2 34 2 1 2 1-31q0-33 32-33 32 0 30 38ZM17-37h30q-2-14-15-14T17-37Z"/>
         <path transform="translate(116)" d="M0 0v-62h15v8q6-10 19-10 14 0 19 11 8-11 23-11 22 0 22 26V0H82v-36q0-14-11-14-14 0-14 17V0H41v-36q0-14-11-14-14 0-14 17V0Z"/>
         <use xlink:href="#n" x="227"/><use xlink:href="#a" x="295"/>
-        <g fill="#62f0cc">
-          <path d="M368-37h35v14h-35Z"/><path d="M417 0v-62h16V0Z"/><circle cx="425" cy="-80" r="9"/>
-          <use xlink:href="#n" x="447"/>
-          <path transform="translate(515)" d="M1-16l14-5q3 10 15 10 12 0 12-6 0-5-11-7l-9-2Q3-30 3-45q0-19 26-19 22 0 27 16l-14 5q-3-9-13-9t-10 6q0 5 10 7l10 2q19 4 19 19Q58 2 30 2 6 2 1-16Z"/>
-          <path transform="translate(577)" d="M0-62h11v-16l16-4v20h16v13H27v27q0 11 16 8v14Q11 6 11-20v-29H0Z"/>
-          <use xlink:href="#a" x="626"/><path d="M700 0v-86h16V0ZM731 0v-86h16V0Z"/>
-        </g>
+        <path d="M368-37h37v14h-37Z" fill="#57e6c1"/>
+        <path d="M417 0v-62h16V0Z"/><rect x="416" y="-89" width="18" height="18" rx="4"/>
+        <use xlink:href="#n" x="447"/>
+        <path transform="translate(515)" d="M1-16l14-5q3 10 15 10 12 0 12-6 0-5-11-7l-9-2Q3-30 3-45q0-19 26-19 22 0 27 16l-14 5q-3-9-13-9t-10 6q0 5 10 7l10 2q19 4 19 19Q58 2 30 2 6 2 1-16Z"/>
+        <path transform="translate(577)" d="M0-62h11v-16l16-4v20h16v13H27v27q0 11 16 8v14Q11 6 11-20v-29H0Z"/>
+        <use xlink:href="#a" x="626"/><path d="M700 0v-86h16V0ZM731 0v-86h16V0Z"/>
       </g>
-      <g transform="translate(54 238)" font-size="20" letter-spacing=".6" fill="#d9edf1">
-        <g fill="#112f40" stroke="#36586a"><rect width="255" height="40" rx="8"/><rect x="267" width="120" height="40" rx="8"/><rect x="400" width="183" height="40" rx="8"/></g>
-        <g stroke="#74ecd3" fill="none" stroke-width="2"><path d="M16 12h17v6H16zM16 22h17v6H16zM285 13h14v14h-14zM289 10v3m6-3v3m-6 14v3m6-3v3m-13-13h3m-3 6h3m14-6h3m-3 6h3"/></g>
-        <path d="M417 20h8m0-7v14m0-14h7m-7 14h7" stroke="#ffb978" stroke-width="2" fill="none"/><g fill="#ffb978"><circle cx="417" cy="20" r="3"/><circle cx="432" cy="13" r="3"/><circle cx="432" cy="27" r="3"/></g>
-        <text x="46" y="27">Debian · Ubuntu</text><text x="315" y="27">amd64</text><text x="446" y="27">1–2 × IPv4</text>
-      </g>
+      <text class="wide" x="55" y="263" fill="#c6d1d5" font-size="23">Debian 12/13<tspan fill="#899ba6"> / </tspan>Ubuntu 22.04+<tspan fill="#899ba6"> / </tspan>amd64</text>
+      <text class="compact" x="55" y="266" fill="#c6d1d5" font-size="34">Debian / Ubuntu / amd64</text>
+      <g text-anchor="middle" fill="#d9e1e1" font-size="28"><text x="744" y="92">A</text><text x="744" y="232">B</text></g>
     </g>
+    <g fill="none">
+      <use xlink:href="#lead-b" y="11" stroke="#04080a" opacity=".8" stroke-width="47"/>
+      <use xlink:href="#lead-b" stroke="#813915" stroke-width="46"/>
+      <use xlink:href="#lead-b" y="-3" stroke="#cf551d" stroke-width="40"/>
+      <use xlink:href="#lead-b" y="-5" stroke="#ff853e" stroke-width="34"/>
+      <use xlink:href="#lead-b" y="-12" stroke="#ffae70" stroke-width="10"/>
+      <use xlink:href="#lead-b" y="-15" stroke="#ffe0ac" stroke-width="3" opacity=".68"/>
+      <use xlink:href="#lead-a" y="12" stroke="#060a0c" opacity=".5" stroke-width="56"/>
+      <use xlink:href="#lead-a" y="7" stroke="#060a0c" opacity=".4" stroke-width="50"/>
+      <use xlink:href="#lead-a" stroke="#116054" stroke-width="46"/>
+      <use xlink:href="#lead-a" y="-3" stroke="#179e85" stroke-width="40"/>
+      <use xlink:href="#lead-a" y="-5" stroke="#3be1bc" stroke-width="34"/>
+      <use xlink:href="#lead-a" y="-12" stroke="#6df0ce" stroke-width="10"/>
+      <use xlink:href="#lead-a" y="-15" stroke="#d4ffed" stroke-width="3" opacity=".66"/>
+    </g>
+    <use xlink:href="#jack" x="774" y="90" color="#3be1bc"/>
+    <use xlink:href="#jack" x="774" y="230" color="#ff853e"/>
+    <rect x="1" y="1" width="1198" height="318" rx="19" fill="none" stroke="white" stroke-opacity=".12" stroke-width="2"/>
   </g>
 </svg>

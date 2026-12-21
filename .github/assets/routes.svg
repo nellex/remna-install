@@ -1,44 +1,42 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="960" height="234" viewBox="0 0 960 234" role="img" aria-labelledby="title desc">
-  <title id="title">RemnaNode · IPv4</title>
-  <desc id="desc">The panel connects to the API on IP A. Clients use IP B on port 443. nginx terminates TLS and forwards WebSocket and TCP to Xray. DIRECT uses IP A.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="840" height="252" viewBox="0 0 840 252" role="img" aria-labelledby="title desc">
+  <title id="title">RemnaNode · dual IPv4</title>
+  <desc id="desc">The panel uses IP A for the RemnaNode API. Clients connect to IP B through nginx on port 443 or through the selected Docker ports. Xray uses IP A for DIRECT traffic.</desc>
   <style>
-    svg { font-family: 'Segoe UI', 'Liberation Sans', sans-serif; font-weight: 600; font-size: 22px; }
-    .canvas { fill: #f3f7f9; } .surface { fill: #fff; stroke: #cad9df; } .text { fill: #142f40; }
-    .small { font: bold 16px 'SFMono-Regular', Consolas, 'Liberation Mono', monospace; letter-spacing: .4px; }
-    .lineA, .lineB { stroke-width: 2.5; fill: none; stroke-linejoin: round; stroke-linecap: round; }
-    .lineA { stroke: #047966; } .lineB { stroke: #b74f1a; } .a { fill: #04705f; } .b { fill: #a64715; }
+    :root { --plate: #f4f6f7; --box: #fff; --rule: #d4dadd; --ink: #1f292f; --api: #006a58; --client: #a7410b; }
     @media (prefers-color-scheme: dark) {
-      .canvas { fill: #0d2331; } .surface { fill: #133447; stroke: #345264; } .text { fill: #edf7fa; }
-      .lineA { stroke: #50d7b9; } .lineB { stroke: #ffab72; } .a { fill: #70efd1; } .b { fill: #ffbb8e; }
+      :root { --plate: #171d22; --box: #20292f; --rule: #39444a; --ink: #eef3f3; --api: #57e6c1; --client: #ffa261; }
     }
+    text { fill: var(--ink); font: bold 25px 'Segoe UI','Liberation Sans',sans-serif; text-anchor: middle; }
+    .key { font: bold 22px 'SFMono-Regular',Consolas,'Liberation Mono',monospace; fill: currentColor; }
+    .a { color: var(--api); } .b { color: var(--client); }
+    .wire { fill: none; stroke: currentColor; stroke-width: 3; stroke-linecap: round; stroke-linejoin: round; }
   </style>
-  <rect class="canvas" x="0" y="0" width="960" height="234" rx="16"/>
-  <g class="surface" stroke-width="1.5">
-    <rect x="25" y="26" width="143" height="66" rx="11"/>
-    <rect x="25" y="140" width="143" height="66" rx="11"/>
-    <rect x="318" y="140" width="130" height="66" rx="11"/>
-    <rect x="594" y="26" width="172" height="180" rx="11"/>
-    <path d="M594 116h172"/>
+  <defs>
+    <g id="port"><rect x="-19" y="-19" width="38" height="38" rx="6" stroke="currentColor" stroke-width="2" fill="var(--box)"/><path d="M-5 13H5" class="wire"/></g>
+    <path id="arrow" d="M-10-7 0 0-10 7" class="wire"/>
+  </defs>
+  <rect x="1" y="1" width="838" height="250" rx="14" fill="var(--plate)" stroke="var(--rule)"/>
+  <path d="M21 92H448" stroke="var(--rule)" stroke-dasharray="4 5" stroke-width="2"/>
+  <rect x="466" y="20" width="184" height="212" rx="10" fill="var(--box)" stroke="var(--rule)" stroke-width="2"/>
+  <path d="M466 92H650" stroke="var(--rule)" stroke-width="2"/>
+  <text x="558" y="64">RemnaNode</text>
+  <text x="558" y="170">Xray</text>
+  <g class="a">
+    <use xlink:href="#port" x="43" y="56"/><text class="key" x="43" y="62">A</text>
+    <text x="116" y="64">Panel</text>
+    <path d="M177 56H278M346 56H450" class="wire"/><use xlink:href="#arrow" x="450" y="56"/>
+    <text class="key" x="312" y="63">API</text>
+    <path d="M650 162H766" class="wire"/><use xlink:href="#arrow" x="766" y="162"/>
+    <text class="key" x="712" y="145">DIRECT</text>
+    <use xlink:href="#port" x="797" y="162"/><text class="key" x="797" y="168">A</text>
   </g>
-  <g class="lineA">
-    <path d="M180 59H581m-10-8 10 8-10 8M778 164h152m-10-8 10 8-10 8"/>
-    <rect x="44" y="48" width="24" height="21" rx="3"/><path d="M44 55h24M52 55v14"/>
-  </g>
-  <g class="lineB">
-    <path d="M180 173H306m-10-8 10 8-10 8M460 173H581m-10-8 10 8-10 8"/>
-    <rect x="47" y="159" width="17" height="28" rx="4"/><path d="M54 182h3"/>
-  </g>
-  <g class="text" text-anchor="middle">
-    <text x="112" y="67">Panel</text><text x="113" y="181">Client</text>
-    <text x="383" y="167">nginx</text><text x="383" y="190" class="small">TLS / SNI</text>
-    <text x="680" y="66">RemnaNode</text><text x="680" y="90" class="small a">API</text>
-    <text x="680" y="170">Xray</text>
-    <g class="small">
-      <text x="383" y="48" class="a">IP A · NODE PORT</text>
-      <text x="243" y="158" class="b">IP B :443</text>
-      <text x="521" y="158" class="b">WS / TCP</text>
-      <text x="855" y="151" class="a">DIRECT</text>
-      <text x="855" y="191" class="a">IP A</text>
-    </g>
+  <g class="b">
+    <use xlink:href="#port" x="43" y="162"/><text class="key" x="43" y="168">B</text>
+    <text x="120" y="170">Client</text>
+    <path d="M177 162H190C215 162 207 132 230 132H249M190 162C215 162 207 204 230 204H249M403 132H450M403 204H450" class="wire"/>
+    <use xlink:href="#arrow" x="450" y="132"/><use xlink:href="#arrow" x="450" y="204"/>
+    <circle cx="190" cy="162" r="5" fill="currentColor"/>
+    <text class="key" x="326" y="139">nginx :443</text>
+    <text class="key" x="326" y="211">TCP / UDP</text>
   </g>
 </svg>

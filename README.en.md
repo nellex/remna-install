@@ -1,255 +1,294 @@
 <p align="center">
-  <img src=".github/assets/banner.svg" width="100%" alt="remna-install — Remnawave Node installer for Debian 12/13 and Ubuntu 22.04+ amd64 with one or two IPv4 addresses" />
+  <img src=".github/assets/banner.svg" width="100%" alt="remna-install — RemnaNode installer for Debian 12/13 and Ubuntu 22.04+ on amd64">
 </p>
 
 <p align="center">
-  <a href="README.md">Русский</a> · <strong>English</strong>
+  <a href="README.md">Русский</a> / <strong>English</strong> &emsp;
+  <a href="#quick-start">Start</a> · <a href="#requirements">Requirements</a> · <a href="#addresses-and-ports">Network</a> · <a href="#usage">Commands</a> · <a href="#optional-components">Modules</a> · <a href="#faq">FAQ</a>
 </p>
-
-<p align="center">
-  <a href="#quick-start">Quick start</a> &nbsp;·&nbsp;
-  <a href="#requirements">Requirements</a> &nbsp;·&nbsp;
-  <a href="#usage">Usage</a> &nbsp;·&nbsp;
-  <a href="#faq">FAQ</a>
-</p>
-
-**remna-install** connects a VPS to an existing [Remnawave panel](https://docs.rw/overview/quick-start). It runs RemnaNode in Docker, not the panel or subscription page. Prompts are in Russian.
-
-| Mode | Client connections |
-| :--- | :--- |
-| **`--ws`** (default) | nginx serves WebSocket and TCP/TLS on `443` with two hostnames. The installer issues and renews a Let's Encrypt certificate. |
-| **`--no-ws`** | Only the TCP/UDP ports you choose for your Xray profile, or just the API. No nginx setup, hostnames, certificates or WS/TCP template. |
-
-Both modes support BBR, WARP, Psiphon and either **`single`** (one IPv4 for everything) or **`dual`** (IP A for the API and `DIRECT` egress, IP B for clients).
 
 ## Quick start
 
-Prepare [IPv4 and DNS](#requirements) on a **fresh node VPS**, not the panel server. Run as `root`:
+**remna-install** deploys RemnaNode in Docker on a fresh VPS. You need an existing [Remnawave panel](https://docs.rw/overview/quick-start) and the node's `SECRET_KEY`. Run as `root` **on the node VPS**, not the panel server. The wizard prompts are in Russian.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/nellex/remna-install/main/install.sh -o ~/remna-install.sh &&
-bash ~/remna-install.sh
+curl -fsSL https://raw.githubusercontent.com/nellex/remna-install/main/install.sh \
+  -o ~/remna-install.sh && bash ~/remna-install.sh
 ```
 
-This saves the [installer](install.sh) from `main` as `~/remna-install.sh`. To inspect it first, run just the first line without `&&`.
+You can [inspect the script](install.sh) or [preview the configuration](#preview) before installing.
 
-1. Press Enter to install nginx with WS and TCP/TLS or answer **no** to use your own profile.
-2. Choose `1` for one IPv4 or `2` for two (default). Confirm the node name, addresses and API port. With nginx, enter three more ports, two hostnames and your email. Without nginx, specify only the ports to publish.
-3. Choose [optional components](#optional-components) and paste `SECRET_KEY` without quotes or the `SECRET_KEY=` prefix. After applying your profile, run `bash ~/remna-install.sh --check`.
+**Do you need nginx?** This is the first prompt. Rerunning the installer does not change the selected mode.
+
+| Answer | How clients connect |
+| :--- | :--- |
+| <kbd>Enter</kbd> | **Through nginx** · `--ws`<br>WebSocket and TCP/TLS share `443`. Prepare [two hostnames](#dns) and an email address. The script handles Let's Encrypt issuance and renewal. |
+| <kbd>no</kbd> | **Straight to Xray** · `--no-ws`<br>Publish the TCP/UDP ports of your own profile, or just the API. No hostname prompts, nginx installation or Certbot setup. |
+
+Next, choose <kbd>1</kbd> for one IPv4 address or <kbd>2</kbd> for two (default). Confirm addresses and ports, select [optional components](#optional-components) and paste the key value without quotes or the `SECRET_KEY=` prefix. After applying your profile, [check the node](#usage).
+
+> [!WARNING]
+> The node key and `vless://` links are visible as you type. Do not record the terminal. Press <kbd>Ctrl</kbd> + <kbd>U</kbd> to clear the line before pressing Enter.
 
 ### Without nginx or WS
 
-After downloading the script, start RemnaNode with network optimization (including BBR if supported), WARP and Psiphon:
+If you have already downloaded the script, you can start with your own profile, network tuning, WARP and Psiphon instead of running the wizard with no flags:
 
 ```bash
 bash ~/remna-install.sh --no-ws --optimize --warp --psiphon
 ```
 
-`--warp` implies acceptance of [Cloudflare's terms](https://www.cloudflare.com/application/terms/). At the client ports prompt, press **Enter** (`none`) to publish only the API, or specify ports such as `443/tcp,8443/udp`. Docker binds each port on the client IP to the same container port. Your profile must configure its listeners and TLS. Do not publish internal services.
+`--warp` implies acceptance of [Cloudflare's terms](https://www.cloudflare.com/application/terms/). At the port prompt enter, for example, `443/tcp,8443/udp`. Press <kbd>Enter</kbd> (`none`) to publish **only the API** and [add ports later](#changing-ports). Your Xray profile defines the listeners and TLS.
 
-For unattended installs, use `--no-ws --inbound-ports 443/tcp,8443/udp`. Omitting the list publishes only the API. To **replace the entire list** later or remove all client bindings, choose one command:
+### Preview
 
-```bash
-bash ~/remna-install.sh --only ports --inbound-ports 443/tcp,8443/udp
-bash ~/remna-install.sh --only ports --inbound-ports none
-```
-
-Changing the list recreates the container and interrupts connections. `--check` verifies port bindings and listeners, not your custom protocol. `--profile`, `--only profile` and `--check-tcp` require an nginx installation.
-
-> [!WARNING]
-> Both `SECRET_KEY` and `vless://` links are visible as you type. Keep them out of recordings and screenshots. Press `Ctrl+U` to clear the line before pressing Enter.
+`--render` writes configuration files and `panel-summary.md` to a **new** directory. It needs no `root` privileges, network access or node key. Choose an unused directory name each time. The script does not change any services.
 
 <details>
-<summary><strong>Preview the configuration without installing anything</strong></summary>
-
-After downloading the script, use `--render` to create a **new** directory with nginx and Compose files and a panel setup table. This mode needs no root privileges, network access or node key. It does not change services. The addresses below are reserved for documentation. For `single`, add `--ip-mode single` and omit `--client-ip`; in `--non-interactive`, omitting `--ip-mode` selects `dual` when a separate `--client-ip` is supplied and `single` otherwise.
+<summary><strong>One IPv4 address · custom TCP/UDP ports</strong></summary>
 
 ```bash
-bash ~/remna-install.sh --render ./node-preview \
-  --name node01 --ip-mode dual --mgmt-ip 192.0.2.10 --client-ip 192.0.2.20 \
-  --client-prefix 32 --interface eth0 \
+bash ~/remna-install.sh --render ./node-direct --no-ws \
+  --name node01 --ip-mode single --mgmt-ip 192.0.2.10 \
+  --inbound-ports 443/tcp,8443/udp --optimize
+```
+
+Inspect the port bindings in `node-direct/compose.yaml`. To preview an API-only deployment, replace the port list with `none`.
+
+</details>
+
+<details>
+<summary><strong>Two IPv4 addresses · nginx, WS and TCP/TLS</strong></summary>
+
+```bash
+bash ~/remna-install.sh --render ./node-preview --ws \
+  --name node02 --ip-mode dual --mgmt-ip 192.0.2.10 \
+  --client-ip 192.0.2.20 --client-prefix 32 --interface eth0 \
   --node-port 2112 --http-port 18080 --ws-port 27020 --tcp-port 27021 \
   --ws-domain ws.example.com --tcp-domain tcp.example.com \
   --email admin@example.com
 ```
 
-Without nginx:
-
-```bash
-bash ~/remna-install.sh --render ./node-direct --no-ws --ip-mode single \
-  --name node02 --mgmt-ip 192.0.2.10 --inbound-ports 443/tcp,8443/udp --optimize
-```
-
-Open `panel-summary.md` in the new directory. Pick a new directory name for each run. Use your provider's actual prefix, not the example `/32`.
+Alongside Compose, `node-preview` contains nginx configuration files and a basic `xray-profile.json`. The addresses are reserved for examples. On a real server use the prefix supplied by your provider, not necessarily `/32`.
 
 </details>
 
 ## Requirements
 
-| Resource | Requirements |
-| :--- | :--- |
-| VPS | Fresh **Debian 12 (bookworm), Debian 13 (trixie)** or **Ubuntu 22.04 or newer** (including interim releases), `amd64`, systemd, Bash, `curl`, `iproute2`, `flock` and `root` access. No existing RemnaNode. `--ws` also requires a server without nginx. |
-| Network | One public IPv4 for `single` or two distinct addresses for `dual`. IP A and its gateway must already be configured. If the provider gives IP B its own NIC, the OS must already have assigned IP B to it. Otherwise the installer adds IP B to A's NIC using the supplied prefix. |
-| Panel | A running Remnawave panel and a node `SECRET_KEY`. No panel API token is required. |
-| Outbound access | Working DNS and APT, access to GitHub, the Docker registry and external IP check services. `--ws` also requires Let's Encrypt. |
+- **System:** Debian 12/13 or Ubuntu 22.04+ (including interim releases), `amd64`, systemd, Bash, `curl`, `iproute2`, `flock` and `root` access.
+- **Fresh node:** no unrelated RemnaNode installation. `--ws` requires a server without nginx. `--no-ws` leaves any existing nginx installation alone.
+- **Network:** at least one public IPv4, a configured gateway for IP A, working DNS and APT. Allow access to GitHub, the Docker registry and external IP check services. `--ws` also needs Let's Encrypt.
+- **Remnawave:** the script does not install a panel or subscription page and does not ask for a panel API token.
 
 ### Addresses and ports
 
+`single` uses one IPv4 address for everything. In `dual`, **A** handles management and `DIRECT` egress, while **B** accepts clients. The two orange branches are alternatives: nginx or published Docker ports.
+
 <p align="center">
-  <img src=".github/assets/routes.svg" width="100%" alt="Dual mode: the panel uses IP A for the RemnaNode API. On IP B, nginx terminates TLS and forwards WS and TCP to Xray. DIRECT exits via IP A." />
+  <img src=".github/assets/routes.svg" width="100%" alt="The panel uses IP A for the API. Clients reach Xray through nginx on IP B:443 or through selected Docker ports on IP B. DIRECT exits via A.">
 </p>
 
-The diagram and table show **nginx mode**. In `single`, IP A and IP B are the same. With `--no-ws` only the API row applies: you choose your own client ports. Use unique `1–65535/tcp` or `1–65535/udp` pairs excluding the API port. Keep `1080` free for Psiphon.
+| Service | Ports and access |
+| :--- | :--- |
+| **A** · API | `2112/tcp` by default. Restrict access to the panel's IP in your provider's firewall. |
+| **B** · nginx | `80/tcp` for HTTP-01 and `443/tcp` for clients. Both ports are public and fixed. |
+| **B** · Docker | `--inbound-ports` in the mode without nginx. The host and container use the same port numbers. |
+| Local | `18080`, `27020`, `27021` are internal TCP ports for nginx, WS and TCP. Keep them private. |
 
-| Bind address | TCP ports | Access |
-| :--- | :--- | :--- |
-| **IP A** | `2112` by default | Panel only. Restrict the API port to the panel's IP in your provider's firewall. |
-| **IP B** (the same as IP A in `single`) | `80`, `443` | Public: HTTP-01 for certificate issuance and renewal, TLS for clients. These two ports are fixed. |
-| **localhost** | `18080`, `27020`, `27021` by default | Internal nginx, WS and TCP listeners. Do not expose these ports publicly. |
+<details>
+<summary><strong>Which ports can I change?</strong></summary>
 
-All selected ports must be free before the first install. With `--ws`, you can change the API and internal ports in the wizard or with `--node-port`, `--http-port`, `--ws-port` and `--tcp-port`: they must be four distinct free TCP ports in `1024–65535`. Keep `1080` free for Psiphon. The installer does not restrict API access for you.
+All selected ports must be free. Set the API port with `--node-port`. With nginx, you can also set `--http-port`, `--ws-port` and `--tcp-port`. Use four distinct TCP ports in `1024–65535`. Nodes sharing an Xray profile must use the same WS/TCP pair. You can choose API and HTTP ports independently on each VPS.
+
+With `--no-ws`, provide unique `1–65535/tcp` or `1–65535/udp` pairs separated by commas without spaces. Both protocols can share a port number. Do not publish internal services or reuse the API port number. Keep `1080` free for Psiphon.
+
+</details>
 
 ### DNS
 
-During installation the script queries each resolver directly and configures **`8.8.8.8` → `1.1.1.1`** on the VPS. A single failure produces a warning. If both are unavailable, it leaves DNS untouched. If system resolution breaks after a change, it rolls the change back. This does not change client or Xray profile DNS.
+**Only for `--ws`:** create two A records pointing at the client IPv4. Both names must resolve to this address alone, with no `AAAA` records. In Cloudflare, use **DNS only**. The names on the certificate will appear in [Certificate Transparency logs](https://letsencrypt.org/docs/ct-logs/).
 
-With `systemd-resolved` it uses a `90-remna-install.conf` drop-in and the `~.` route. After a failure, the service may continue using the secondary server. For a regular `/etc/resolv.conf`, the original is backed up to `/opt/remna-install/resolv.conf.original`. Check third-party DNS managers before installation.
+For example, for `ws.example.com` and `tcp.example.com`:
 
-**With nginx only:** both names must resolve **only to the public client IPv4**: IP B in `dual` mode or the single IP A in `single` mode. If you use Cloudflare DNS, select **DNS only**. Remove `AAAA` records for these two names.
+- `single` — point both records at **A** (`192.0.2.10`);
+- `dual` — point both records at **B** (`192.0.2.20`).
 
-| Example name | Type | Value |
-| :--- | :---: | :--- |
-| `ws.example.com` | A | `192.0.2.20` (IP B in `dual`) or `192.0.2.10` (single IP in `single`) |
-| `tcp.example.com` | A | `192.0.2.20` (IP B in `dual`) or `192.0.2.10` (single IP in `single`) |
+**In both modes** the installer tests and configures the VPS resolvers: `8.8.8.8` → `1.1.1.1`. This does not change client or Xray profile DNS.
 
-> [!NOTE]
-> Both certificate names will appear in public [Certificate Transparency logs](https://letsencrypt.org/docs/ct-logs/). Two subdomains of the same domain are fine.
+<details>
+<summary><strong>Fallback DNS and rollback</strong></summary>
+
+If one resolver is unavailable, the wizard warns you. If neither responds, it leaves the settings untouched. If system resolution fails after a change, the script restores the previous configuration.
+
+With `systemd-resolved` the script uses the `90-remna-install.conf` drop-in and the `~.` route. The service may keep using the secondary server after a failure. For a regular `/etc/resolv.conf`, the backup is `/opt/remna-install/resolv.conf.original`. Check any third-party DNS manager before installation.
+
+</details>
 
 ## Usage
 
-Run these commands on the same node. Use `--help` for the full option list. The script stays at the path you downloaded it to.
+After applying your profile, run diagnostics on the same VPS:
 
-| Command | What it checks or displays |
+```bash
+bash ~/remna-install.sh --check
+```
+
+This checks routes, DNS, the API, services, ports, active outbounds, the kernel and network queues. With nginx it also verifies hostnames, TLS and the WS upgrade. A `101` response does not validate a UUID. Without nginx the check covers Docker bindings and listeners, not your profile's protocol.
+
+| Flag in place of `--check` | Result |
 | :--- | :--- |
-| `bash ~/remna-install.sh --summary` | Saved settings, port bindings and, with nginx, the external WS path. |
-| `bash ~/remna-install.sh --profile` | Basic node JSON. For a custom port pair, add `--ws-port PORT --tcp-port PORT`. |
-| `bash ~/remna-install.sh --check` | Routes, DNS, API, services, ports, outbounds, kernel and network queues. With nginx, also verifies hostnames, TLS and WS upgrade. `HTTP 101` does not validate the UUID. |
-| `bash ~/remna-install.sh --check-tcp` | TLS and SNI. Paste a TCP link from the subscription to test data transfer over VLESS, or press Enter to skip that step. |
+| `--summary` | Addresses, ports and the public WS path if applicable. |
+| `--check-tcp` | TLS, SNI and VLESS data transfer test. Requires nginx mode. |
+| `--profile` | Basic JSON template. Requires nginx mode. |
+| `--help` | All available options. |
+
+### Changing ports
+
+**Only for `--no-ws`.** Changing bindings recreates the container and interrupts connections. Supply the entire list, not just the new ports:
+
+```bash
+bash ~/remna-install.sh --only ports --inbound-ports 443/tcp,8443/udp
+```
+
+<details>
+<summary><strong>Remove all client bindings and keep only the API</strong></summary>
+
+```bash
+bash ~/remna-install.sh --only ports --inbound-ports none
+```
+
+</details>
 
 ### Converting from one IPv4 to two
 
-Check `ip -br -4 addr` first. If your provider added a second NIC for IP B, make sure the address is already on that NIC. Connect over SSH **to IP A**, not IP B, and open your provider's recovery console.
-
-**With nginx**, point both hostnames at IP B. **Without nginx**, allow the selected ports on IP B. Moving the bindings recreates the container. Run:
+1. Connect over SSH **to IP A** and open your provider's recovery console. Check `ip -br -4 addr`. If B has a separate NIC, the address must already be on it. Otherwise the script adds B to A's NIC.
+2. **With nginx**, allow TCP `80` and `443` on B. Lower the DNS TTL in advance and point both hostnames at B before the move. **Without nginx**, allow the chosen client ports on B.
+3. Supply your provider's address and prefix. You can omit `--client-prefix` if the address is already assigned to the interface.
 
 ```bash
 bash ~/remna-install.sh --only second-ip --client-ip 192.0.2.20 --client-prefix 24
 ```
 
-Without `--client-prefix`, the command succeeds only when IP B is already configured on the interface with the same prefix. In `--ws` mode, open TCP `80`/`443` for the new IP B in your provider's firewall beforehand and lower the DNS TTL if possible: after the switch the old IP no longer serves client ports. The script checks DNS, adds IP B, moves nginx to `IP B:80/443`, then checks TLS, the API and WebSocket. RemnaNode is not recreated. On failure before settings are committed, it restores the previous nginx configuration, removes the added IP and `remna-address` unit and reports the rollback; if DNS already pointed at the new address, switch the A records back to the old IP A. After a successful conversion, run `--check`.
+Moving nginx does not recreate RemnaNode. Moving published ports in `--no-ws` mode recreates the container. On success, run `--check`: the old address no longer accepts clients. On rollback, restore the A records to their original IP if you changed DNS.
 
 ### Two network interfaces
 
-On a fresh `dual` install or during `--only second-ip`, the installer identifies NICs by their IP addresses, not by names such as `eth0` or `eth1`. It leaves working routes alone and prompts before fixing an incorrect setup. For unattended installs, explicitly allow routing changes with `--configure-routing`. For an existing `dual` node with two NICs, run:
+The wizard identifies NICs by IP during a `dual` install or `--only second-ip`. It leaves working routes alone and asks before fixing incorrect ones. Unattended installs require `--configure-routing` to authorize changes.
+
+> [!WARNING]
+> Routing changes can interrupt SSH. Keep your provider's console open. The script does not restrict SSH or API access. If SSH listens on all addresses, restrict access on IP B separately.
+
+On a node already using `dual` with two NICs:
 
 ```bash
 bash ~/remna-install.sh --only routing
 ```
 
-- A keeps the main default route. Replies from IP B use B's gateway in a separate table, even if both NICs share a gateway. If B's gateway is unknown and the subnets differ, supply the provider's gateway with `--client-gateway IPv4`.
-- Supported configurations are static IPv4 with **Netplan and networkd** (one YAML file) or **ifupdown** (`auto` and `inet static`). The installer stops on conflicting tables `1050`/`1058`, priorities `1058`/`1060` or ambiguous layouts. Configure DHCP or custom policies in the OS beforehand.
-- The installer backs up the original file to `/opt/remna-install/routing-*/original` and arms a three-minute rollback timer. It checks both route selections and the host's public IP. Failed migration checks roll back the current transaction. Fresh installs commit the network separately before installing the node.
+<details>
+<summary><strong>Gateways, routing tables and the three-minute rollback timer</strong></summary>
 
-> [!WARNING]
-> Routing changes can interrupt SSH. For `50-cloud-init` and `50-cloud-init.yaml`, the installer disables cloud-init network rewrites. Keep the provider console available. Restrict SSH and API access yourself. In `--no-ws` mode, routing Docker replies through the second NIC reserves rule priority `1059` and mark `0x524d4e41` in `mangle` without changing filter rules. IP B needs its own routing table.
+- A keeps the main default route. B replies through B's gateway in a separate table, even if both NICs share a gateway. For different subnets without a known gateway for B, set `--client-gateway IPv4` using your provider's instructions.
+- Automatic configuration supports static IPv4 with **Netplan and networkd** (one YAML file) or **ifupdown** (`auto` and `inet static`). Configure DHCP or custom policies in the OS beforehand. The installer stops on conflicting tables `1050`/`1058`, priorities `1058`/`1060` or ambiguous layouts.
+- In `--no-ws` mode, Docker replies via B require a separate table, priority `1059` and mark `0x524d4e41` in `mangle`. Filter rules do not change.
+- The installer saves the original file to `/opt/remna-install/routing-*/original`. For `50-cloud-init` and `50-cloud-init.yaml` it disables cloud-init network rewrites. It arms a three-minute rollback timer before applying changes.
+- The installer checks route selection for both NICs and the host's public IP. Failed migrations roll back the current changes, including nginx configuration and the added address. Fresh installs commit the network separately before installing the node.
+
+</details>
 
 ### Optional components
 
-Select a component during installation or run **one** of the following commands later. These commands **change settings**. Plan for a brief interruption: applying limits or adding mounts can recreate the container.
+Choose components in the wizard or run **one step** later. These commands change settings: adding mounts or applying resource limits may recreate the container.
 
-| Component | On an installed node | Effect |
-| :--- | :--- | :--- |
-| System DNS | `bash ~/remna-install.sh --only dns` | Test and persist `8.8.8.8` followed by `1.1.1.1` without recreating the node. |
-| WARP | `bash ~/remna-install.sh --only warp` | WireGuard in Xray. Registration via [wgcf](https://github.com/ViRb3/wgcf) implies acceptance of [Cloudflare's terms](https://www.cloudflare.com/application/terms/). |
-| Psiphon | `bash ~/remna-install.sh --only psiphon` | [Private SOCKS5](https://github.com/Chara-Freedom/vps-psiphon) on the Docker gateway. Requires `/dev/net/tun`. Use TCP in Xray rules. |
-| Network | `bash ~/remna-install.sh --only optimize` | BBR and `fq` where supported, buffers, limits and log settings. Add `--zram` for compressed swap on VPS instances with up to 2 GiB of RAM and no configured swap. |
-| Kernel | `bash ~/remna-install.sh --only xanmod` | XanMod LTS from a temporary APT source. An optional final step, not required for a standard installation. If XanMod publishes no packages for your Debian/Ubuntu release, the step stops with a message. |
+Example for an installed node:
 
-**Adding an outbound does not reroute all traffic.** `DIRECT` via IP A is the default. Place rules for `warp-out` or `psiphon-out` **before** the final `DIRECT` rule in the server profile. Requests matching an unavailable outbound are blocked. Never copy `xray-local` into the panel.
+```bash
+bash ~/remna-install.sh --only optimize
+```
 
-If Xray is already running, the installer replaces `blackhole` placeholders without restarting it. If no profile is assigned yet, Xray will load the outbounds on startup. `--check` compares the running outbounds with local settings without making changes. To repair a stale placeholder on an older installation, run `--only warp` or `--only psiphon` with the updated script. If the same tag already has a different live outbound, review its settings before restarting Xray from the panel to replace it.
+| Step after `--only` | What changes |
+| :--- | :--- |
+| `optimize` | BBR and `fq` where supported, buffers, limits and logs. |
+| `warp` | WireGuard in Xray via [wgcf](https://github.com/ViRb3/wgcf). |
+| `psiphon` | [Private SOCKS5](https://github.com/Chara-Freedom/vps-psiphon) on the Docker gateway. Requires `/dev/net/tun`. |
+| `dns` | Test and persist system resolvers. |
+| `xanmod` | Install the XanMod LTS kernel from a temporary APT source. |
 
 <details>
-<summary><strong>Before installing XanMod</strong></summary>
+<summary><strong>WARP and Psiphon: which traffic uses them?</strong></summary>
 
-You need KVM/QEMU or Xen HVM/PVH, GRUB, `initramfs-tools`, Secure Boot disabled and access to a recovery console. The installer checks for at least 256 MiB free in `/boot` and at least 1536 MiB on the filesystems hosting `/`, `/lib/modules` and `/var/cache/apt`.
+Adding an outbound does not redirect all traffic. The basic profile defaults to `DIRECT` via IP A. Rules for `warp-out` and `psiphon-out` (TCP only) must precede the final `DIRECT` rule. If the local outbound is missing, its rule in the basic profile blocks the request. Never copy `xray-local` into the panel.
 
-Take a VPS snapshot first. Do not reboot if the boot checks fail. The script asks for confirmation before rebooting and never reboots in `--non-interactive` mode. After booting, run `--check` and confirm the running kernel. Run `--only xanmod` again to update XanMod.
+WARP registration implies acceptance of [Cloudflare's terms](https://www.cloudflare.com/application/terms/). To use a private wgcf file instead, pass `--warp-profile FILE`.
+
+If Xray is running, the script replaces `blackhole` placeholders without restarting it. Otherwise the outbounds load with the profile. `--check` only inspects them. For a stale placeholder, rerun `--only warp` or `--only psiphon` with the updated script. If the tag already has another active outbound, review the settings before restarting Xray from the panel.
 
 </details>
 
 <details>
-<summary><strong>Reruns and automation</strong></summary>
+<summary><strong>ZRAM and XanMod: requirements and reboots</strong></summary>
 
-The installer stores its state in `/opt/remna-install`, and Compose and `.env` in `/opt/remnanode`. Reruns reuse the saved mode and ports. Legacy nodes use `--ws`. Switching between `--ws` and `--no-ws` on an installed node is not supported. Do not delete state to bypass these checks.
+`--zram` adds compressed swap to the optimization step on VPS instances with up to 2 GiB of RAM and no other swap. XanMod is optional and runs last, provided packages exist for your OS release.
 
-With `--non-interactive`, supply the settings listed by `--help` and pass `--secret-file` pointing to a mode `600` file containing just the key value. Do not put the key itself on the command line. Optional components are skipped unless requested. The `--no-*` flags do not uninstall existing components.
+Before installing a kernel, take a VPS snapshot and verify recovery console access. You need KVM/QEMU or Xen HVM/PVH, GRUB, `initramfs-tools`, Secure Boot disabled, at least 256 MiB in `/boot` and 1536 MiB on the filesystems hosting `/`, `/lib/modules` and `/var/cache/apt`.
+
+Do not reboot if boot checks fail. The script asks for confirmation and never reboots in `--non-interactive` mode. After booting, check the running kernel with `--check`. To update it, repeat `--only xanmod`.
 
 </details>
 
 ## FAQ
 
 <details>
-<summary><strong>Can I use one IP or one hostname?</strong></summary>
+<summary><strong>Can I use just one IP or hostname?</strong></summary>
 
-One IPv4 is supported: choose `single` mode, where the API, client ports and egress share one address. With nginx you need two hostnames for WS and TCP. `--no-ws` requires neither. `dual` mode requires two distinct IPv4 addresses. If DNS validation fails, compare the A records with the expected client address (IP B, or the single IP in `single` mode), check for AAAA records and allow time for propagation. For HTTP-01 errors, check that TCP port 80 on that address is reachable from the internet.
+Both modes support one IP. nginx requires two different names, which can be in the same zone. `--no-ws` does not ask for hostnames. For HTTP-01 errors, check [DNS](#dns) and external access to `80/tcp`.
 
 </details>
 
 <details>
 <summary><strong>Why does WS return 404 when the website works?</strong></summary>
 
-A normal browser request to the WS path without an Upgrade header returns 404. Run `--check`: a successful WebSocket upgrade returns `101`. If it fails, compare the external path with `--summary` and check that the WS profile inbound uses `/ws` internally.
+A browser without the Upgrade header gets `404` on the WS path. Run `--check`. If it does not return `101`, compare the public path with `--summary` and check that the internal profile path is `/ws`.
 
 </details>
 
 <details>
-<summary><strong>Can I choose different ports?</strong></summary>
+<summary><strong>WS works but TCP doesn't. What should I check?</strong></summary>
 
-Yes. With `--no-ws`, set the API port and `--inbound-ports`. With nginx, the wizard asks for the API port (`2112`), internal nginx HTTP port (`18080`), WebSocket (`27020`) and TCP (`27021`); Enter keeps the default. For unattended runs use `--node-port`, `--http-port`, `--ws-port` and `--tcp-port`. All four ports must be free and distinct. WS and TCP ports belong to the Xray profile, so nodes sharing one profile must use the same pair. API and HTTP ports can be chosen independently per node.
+Run `--check-tcp`. Paste a current TCP subscription link when prompted. Pressing Enter skips the VLESS data transfer test and checks only TLS and SNI.
 
 </details>
 
 <details>
-<summary><strong>WS works but TCP does not. What should I check?</strong></summary>
+<summary><strong>How do I rerun or automate installation?</strong></summary>
 
-Compare the TCP settings from `--summary` with the node settings in the panel, then run `--check-tcp` with a current link.
+State is in `/opt/remna-install`; Compose and `.env` are in `/opt/remnanode`. Reruns keep the mode and ports. Legacy installations use `--ws`. Do not delete state to change modes.
+
+In `--non-interactive` mode, supply the options from `--help` and use `--secret-file` with just the key value in a mode `600` file. Never pass the key in arguments. Without `--ip-mode`, a separate `--client-ip` selects `dual`; otherwise the network defaults to `single`. The default mode is `--ws` with no optional components. With `--no-ws` and no port list only the API is published. The `--no-*` flags do not remove existing components.
 
 </details>
 
 <details>
 <summary><strong>What is the difference between --profile and --only profile?</strong></summary>
 
-`--profile` just prints the basic JSON. Use `--ws-port` and `--tcp-port` for a custom port pair. `--only profile` **migrates an older installation managed by this script**. It recreates the node, mounts the log directory and changes WS forwarding. Panel setup is not part of the public documentation. Fresh installations do not need this step.
+Both commands are for nginx mode. `--profile` prints basic JSON. For a custom port pair, add `--ws-port PORT --tcp-port PORT`. Do not replace your routing rules with the template. `--only profile` migrates an older installation: it recreates the node, mounts the log directory and changes WS forwarding. Fresh installations do not need it.
 
 </details>
 
 <details>
 <summary><strong>Xray cannot open /var/log/remnanode/access.log</strong></summary>
 
-If an older installation lacks the directory, run `bash ~/remna-install.sh --only logs` and reapply the profile. The host log directory is `/opt/remnanode/logs`. Avoid leaving access logs enabled unnecessarily: they retain connection history.
+On an older node without the log directory, run `bash ~/remna-install.sh --only logs` and reapply the profile. Host logs are in `/opt/remnanode/logs`. Disable access logging after troubleshooting: it stores connection history.
 
 </details>
 
 <details>
 <summary><strong>What if an optional step fails?</strong></summary>
 
-If the installer says it saved the node settings, fix the reported problem and retry just the failed step with `--only`. For example, check outbound UDP connectivity for WARP. The installer skips the kernel step and reboot when an optional component fails. If you see a `.new` file, compare it with your manually edited configuration first.
+If the script says the node settings were saved, fix the cause and rerun just that step with `--only`. For WARP, check outbound UDP. The installer skips kernel installation and reboot when an optional component fails. If you see a `.new` file, compare it with your manually edited configuration first.
 
 </details>
 
 ---
 
-[Report an issue](https://github.com/nellex/remna-install/issues/new?template=bug.yml) · [Source code](install.sh) · [Back to top](#quick-start)
+**Found a bug?** [Open an issue](https://github.com/nellex/remna-install/issues/new?template=bug.yml) · [Source code](install.sh) · [Back to top](#quick-start)
 
-Include the failing stage and error message in public issues. Redact IPs, domains, WS paths, keys, UUIDs and subscription links.
+Do not publish `.env`, IP addresses, domains, WS paths, keys, UUIDs, subscription links or full command output.

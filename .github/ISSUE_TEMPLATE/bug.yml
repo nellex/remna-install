@@ -1,5 +1,5 @@
-name: Ошибка установки / Bug report
-description: Проблема при установке или проверке ноды · Report an installation or diagnostic issue
+name: Ошибка remna-install / Bug report
+description: Установка, сеть и диагностика · Installation, networking and diagnostics
 body:
   - type: markdown
     attributes:
@@ -14,12 +14,33 @@ body:
       options:
         - Установка / Installation
         - DNS / nginx / TLS
-        - RemnaNode / WS / TCP
+        - RemnaNode / API / Xray
+        - Порты Docker / Docker ports
+        - Второй IPv4 и маршруты / Second IPv4 and routing
+        - Диагностика / Diagnostics
         - WARP / Psiphon
         - Optimize / ZRAM / XanMod
         - Другое / Other
     validations:
       required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Вход / Client connection
+      options:
+        - "--ws · nginx + WS + TCP/TLS"
+        - "--no-ws · TCP/UDP"
+        - "--no-ws · Только API / API only"
+        - Не знаю / Not sure
+  - type: dropdown
+    id: network
+    attributes:
+      label: Сеть / Network
+      options:
+        - single · 1 IPv4
+        - dual · 2 IPv4, 1 NIC
+        - dual · 2 IPv4, 2 NICs
+        - Не знаю / Not sure
   - type: input
     id: environment
     attributes:
