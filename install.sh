@@ -35,15 +35,90 @@ WARP_PROFILE='' WARP_JSON='' SOCKS_GATEWAY=''
 APT_READY=0
 FAILED=()
 
-die() { printf 'Ошибка: %s\n' "$*" >&2; exit 1; }
-log() { printf '\n==> %s\n' "$*"; }
-warn() { printf 'Внимание: %s\n' "$*" >&2; }
+# Presentation belongs to the terminal, never to rendered files or CLI data.
+UI_TTY=0 UI_RESET='' UI_BOLD='' UI_MINT='' UI_AMBER='' UI_RED=''
+OUTBOUND_STATE=saved SERVICES_VERIFIED=0
+init_ui() {
+    [[ -t 1 && ${TERM:-dumb} != dumb && $NON_INTERACTIVE == 0 ]] || return 0
+    case $MODE in install|only|check|check-tcp|help) ;; *) return 0 ;; esac
+    UI_TTY=1
+    [[ ! -v NO_COLOR ]] || return 0
+    UI_RESET=$'\e[0m' UI_BOLD=$'\e[1m' UI_RED=$'\e[1;31m'
+    local background=${COLORFGBG:-} mint='87;230;193' amber='255;162;97' cyan=79 orange=215
+    if [[ ${background##*;} == 15 || ${background##*;} == 7 ]]; then
+        mint='0;106;88' amber='167;65;11' cyan=29 orange=130
+    fi
+    case ${COLORTERM:-}:$TERM in
+        truecolor:*|24bit:*|*:*direct*) UI_MINT=$'\e[38;2;'"${mint}m" UI_AMBER=$'\e[38;2;'"${amber}m" ;;
+        *:*-256color*) UI_MINT=$'\e[38;5;'"${cyan}m" UI_AMBER=$'\e[38;5;'"${orange}m" ;;
+        *) UI_MINT=$'\e[36m' UI_AMBER=$'\e[33m' ;;
+    esac
+}
+
+terminal_width() {
+    local width
+    width=$(stty size 2>/dev/null </dev/tty) || width=${COLUMNS:-}
+    width=${width##* }
+    [[ $width =~ ^[1-9][0-9]{1,3}$ ]] || width=40
+    printf '%s' "$width"
+}
+
+banner() {
+    ((UI_TTY)) || return 0
+    local left right
+    if (($(terminal_width) >= 64)); then
+        while IFS=: read -r left right; do
+            printf '%s%s%s%s%s\n' "$UI_BOLD" "$left" "$UI_MINT" "$right" "$UI_RESET"
+        done <<'LOGO'
+                                 :    _           _        _ _
+  _ __ ___ _ __ ___  _ __   __ _ :   (_)_ __  ___| |_ __ _| | |
+ | '__/ _ \ '_ ` _ \| '_ \ / _` |:___| | '_ \/ __| __/ _` | | |
+ | | |  __/ | | | | | | | | (_| |:___| | | | \__ \ || (_| | | |
+ |_|  \___|_| |_| |_|_| |_|\__,_|:   |_|_| |_|___/\__\__,_|_|_|
+LOGO
+    else
+        printf '  %s>_%s  %sremna%s-install%s\n' "$UI_MINT" "$UI_RESET" "$UI_BOLD" "$UI_MINT" "$UI_RESET"
+    fi
+    printf '%s\n' "${OS_NAME:+  $OS_NAME}"
+}
+
+section() {
+    [[ $UI_TTY == 1 && -t 1 ]] || return 0
+    printf '\n  %s::%s %s%s%s\n' "$UI_MINT" "$UI_RESET" "$UI_BOLD" "$1" "$UI_RESET"
+}
+
+wizard_header() {
+    if ((UI_TTY)); then
+        banner
+        section 'Нода и сеть'
+    elif ((NON_INTERACTIVE == 0)); then
+        log "Remnawave Node · $OS_NAME"
+    fi
+}
+
+status_line() {
+    if ((UI_TTY)) && [[ -t 1 ]]; then
+        printf '  %s%s%s %s\n' "$1" "$2" "$UI_RESET" "$3"
+    else
+        printf '\n==> %s\n' "$3"
+    fi
+}
+log() { status_line "$UI_MINT" '->' "$*"; }
+ok()  { status_line "$UI_MINT" '[OK]' "$*"; }
+
+notice() {
+    local label=$2
+    if ((UI_TTY)) && [[ -t 2 ]]; then label="  $1$label$UI_RESET"; fi
+    printf '%s %s\n' "$label" "$3" >&2
+}
+die() { notice "$UI_RED" 'Ошибка:' "$*"; exit 1; }
+warn() { notice "$UI_AMBER" 'Внимание:' "$*"; }
 cleanup() {
     if [[ -n $ROUTE_BACKUP ]]; then rollback_routing || :; fi
     if [[ -n $WORK_DIR ]]; then rm -rf -- "$WORK_DIR"; fi
 }
 on_error() {
-    if [[ $- == *e* ]]; then printf 'Ошибка на этапе %s, строка %s.\n' "$PHASE" "$1" >&2; fi
+    if [[ $- == *e* ]]; then notice "$UI_RED" 'Ошибка' "на этапе $PHASE, строка $1."; fi
 }
 
 usage() {
@@ -144,7 +219,7 @@ parse_args() {
     local option enabled
     while (($#)); do
         case $1 in
-            --help|-h) usage; MODE=help; return ;;
+            --help|-h) MODE=help; return ;;
             --summary|--check|--check-tcp|--profile) set_mode "${1#--}"; shift; continue ;;
             --non-interactive) NON_INTERACTIVE=1; shift; continue ;;
             --configure-routing) ROUTING=1; shift; continue ;;
@@ -302,8 +377,9 @@ prompt() {
     # Only trim the edges of public answers. SECRET_KEY has a separate reader.
     local LC_ALL=C.UTF-8
     local padding=$'\xc2\xa0\xe2\x80\xaf\xe2\x80\x8b\xef\xbb\xbf'
+    if ((UI_TTY)); then label="  $UI_MINT?$UI_RESET $label"; fi
     while :; do
-        printf '%s%s: ' "$label" "${default:+ [$default]}" >&3
+        printf '%s%s: ' "$label" "${default:+ ${UI_AMBER}[$default]$UI_RESET}" >&3
         IFS= read -r answer <&3 || die 'ввод отменён'
         answer=${answer#"${answer%%[![:space:]"$padding"]*}"}
         answer=${answer%"${answer##*[![:space:]"$padding"]}"}
@@ -350,10 +426,19 @@ choose() {
 }
 
 select_components() {
-    log 'Дополнительные компоненты'
+    if (( ! UI_TTY )); then
+        log 'Дополнительные компоненты'
+    elif [[ $MODE == install ]]; then
+        section 'Дополнительные компоненты'
+    fi
     if [[ -n $WARP_JSON ]]; then WARP=${WARP:-0}; fi
     if [[ -n $SOCKS_GATEWAY ]]; then PSIPHON=${PSIPHON:-0}; fi
-    choose WARP 'Подключить WARP и принять условия Cloudflare (https://www.cloudflare.com/application/terms/)?' нет
+    local terms=https://www.cloudflare.com/application/terms/
+    if ((UI_TTY)) && [[ -z $WARP ]]; then
+        printf '    %s\n' "$terms"
+        terms=''
+    fi
+    choose WARP "Подключить WARP и принять условия Cloudflare${terms:+ ($terms)}?" нет
     if [[ -n $WARP_JSON && $WARP == 0 && $MODE == install ]]; then
         log 'Сохранённый выход WARP остаётся в локальной конфигурации.'
     fi
@@ -421,7 +506,7 @@ parse_inbounds() {
 collect_ports() {
     local key occupied
     if ((WS && NON_INTERACTIVE == 0)) && [[ -z $WS_PORT || -z $TCP_PORT ]]; then
-        log 'Порты ноды. Для общего профиля используйте одну пару WS/TCP на всех нодах.'
+        log 'Для общего профиля используйте одну пару WS/TCP на всех нодах.'
     fi
     for key in "${PORT_KEYS[@]}"; do
         [[ -z ${!key} ]] || continue
@@ -775,7 +860,7 @@ commit_routing() {
         mv pending confirmed
     ) 8>"$ROUTE_BACKUP/lock"
     systemctl stop "remna-${ROUTE_BACKUP##*/}.timer" || warn 'таймер уже завершился'
-    log "Маршруты проверены. Резервная копия: $ROUTE_BACKUP"
+    ok "Маршруты проверены. Резервная копия: $ROUTE_BACKUP"
     ROUTE_BACKUP=''
 }
 
@@ -826,16 +911,16 @@ collect_settings() {
     local -a fields
     if [[ -z $WS ]]; then
         if ((NON_INTERACTIVE)); then WS=1; else
-            choose WS 'Настроить nginx, WebSocket и TCP/TLS? Нет — RemnaNode с портами вашего профиля' да
+            choose WS 'Настроить nginx, WebSocket и TCP/TLS? Нет — свои порты Xray' да
         fi
     fi
     set_layout "$WS"
     if ((NON_INTERACTIVE == 0)); then
         if ((WS)); then
-            printf '%s\n' 'Домены WS и TCP должны указывать на клиентский IPv4, без AAAA.' \
+            printf '    %s\n' 'Домены WS и TCP должны указывать на клиентский IPv4, без AAAA.' \
                 "Оба домена попадут в публичные журналы сертификатов Let's Encrypt."
         else
-            log 'RemnaNode без nginx. Входы и TLS задаёт профиль панели. Публикуйте только его клиентские порты.'
+            log 'Без nginx. Входы и TLS задаёт профиль. Укажите только клиентские порты.'
         fi
     fi
     if [[ -z $NETWORK_MODE ]] && ((NON_INTERACTIVE == 0)); then
@@ -909,11 +994,18 @@ collect_settings() {
             [[ -n $CLIENT_PREFIX ]] || prompt CLIENT_PREFIX 'Префикс IP B по данным провайдера (например 24 или 32)'
         fi
     fi
+    if ((WS)); then
+        if [[ -z $NODE_PORT || -z $HTTP_PORT || -z $WS_PORT || -z $TCP_PORT || -z $WS_DOMAIN || -z $TCP_DOMAIN || -z $EMAIL ]]; then
+            section 'Порты и домены'
+        fi
+    elif [[ -z $NODE_PORT || -z $INBOUND_PORTS ]]; then
+        section 'Порты'
+    fi
     collect_ports
     if (( ! WS )); then
         if [[ -z $INBOUND_PORTS ]]; then
             while :; do
-                prompt INBOUND_PORTS 'Порты Xray на клиентском IP (например 443/tcp,8443/udp; none — только API)' none
+                prompt INBOUND_PORTS 'Порты Xray (443/tcp,8443/udp; none — только API)' none
                 parse_inbounds && break
                 warn "$INBOUND_RULE"
             done
@@ -1319,6 +1411,122 @@ EOF
     printf 'Повтор этапа: --only logs|warp|psiphon|optimize|xanmod|second-ip|routing|dns. После применения в панели: --check.\n'
 }
 
+# Only the automatic terminal report uses the frame. Keep --summary, --render
+# and redirected output byte-for-byte identical to the saved Markdown.
+summary_heading() {
+    local title=$1
+    printf '%s%s─ %s%s%s %s%s%s\n' "$UI_MINT" "${2:-├}" "$UI_BOLD" "$title" "$UI_RESET$UI_MINT" \
+        "${rule:0:inside-${#title}-3}" "${3:-┤}" "$UI_RESET"
+}
+
+summary_row() {
+    local label=$1 value=$2 color=${3:-} chunk space
+    # Bash printf pads by byte. Measure plain text before adding ANSI codes.
+    if (( ${#value} > inside - 18 )); then
+        printf '│  %s%*s│\n' "$label" "$((inside - 2 - ${#label}))" ''
+        label=''
+    else
+        printf -v space '%*s' "$((14 - ${#label}))" ''
+        label=$label$space
+    fi
+    while :; do
+        chunk=${value:0:inside-4}
+        printf '│  %s%s%s%s%*s│\n' "$label" "$color" "$chunk" "$UI_RESET" \
+            "$((inside - 2 - ${#label} - ${#chunk}))" ''
+        (( ${#chunk} < ${#value} )) || break
+        value=${value:${#chunk}}
+    done
+}
+
+summary_outbound() {
+    local title=$1 stage=$2 configured=$3 protocol=$4
+    if [[ " ${FAILED[*]} " == *" $stage "* ]]; then
+        summary_row "$title" "[!] --only $stage" "$UI_RED"
+    elif [[ -z $configured ]]; then
+        summary_row "$title" 'не настроен'
+    else
+        case $OUTBOUND_STATE in
+            active) summary_row "$title" "[OK] $protocol в Xray" "$UI_MINT" ;;
+            waiting) summary_row "$title" 'сохранён, ждёт Xray' "$UI_AMBER" ;;
+            saved) summary_row "$title" 'сохранён, не проверен' ;;
+        esac
+    fi
+}
+
+show_summary() {
+    if (( ! UI_TTY )) || [[ ! -t 1 ]]; then
+        cat "$STATE_DIR/panel-summary.md"
+        return
+    fi
+    local LC_ALL=C.UTF-8 width inside rule kernel
+    width=$(terminal_width)
+    if ((width < 24)); then
+        cat "$STATE_DIR/panel-summary.md"
+        return
+    fi
+    # One spare column prevents an automatic newline on the right margin.
+    inside=$(( (width > 77 ? 77 : width) - 3 ))
+    printf -v rule '%*s' "$inside" ''
+    rule=${rule// /─}
+    printf '\n'
+    summary_heading 'Сеть' '╭' '╮'
+    summary_row 'Нода' "$NAME / $NETWORK_MODE" "$UI_BOLD"
+    if [[ $NETWORK_MODE == dual ]]; then
+        summary_row 'A  API, выход' "$MGMT_IP · $IFACE" "$UI_MINT"
+        summary_row 'B  Клиенты' "$CLIENT_IP · $CLIENT_IFACE" "$UI_AMBER"
+    else
+        summary_row 'Общий IPv4' "$MGMT_IP · $IFACE" "$UI_MINT"
+    fi
+
+    summary_heading 'Порты'
+    summary_row 'API' "$NODE_PORT/tcp"
+    if ((WS)); then
+        summary_row 'nginx' '80/tcp · 443/tcp'
+        summary_row 'WebSocket' "$WS_DOMAIN" "$UI_BOLD"
+        summary_row 'WS Path' "$WS_PATH" "$UI_AMBER"
+        summary_row 'TCP/TLS' "$TCP_DOMAIN" "$UI_BOLD"
+        summary_row 'localhost' "HTTP $HTTP_PORT · WS $WS_PORT · TCP $TCP_PORT"
+    elif ((${#INBOUNDS[@]})); then
+        summary_row 'Xray' "$INBOUND_PORTS" "$UI_AMBER"
+    else
+        summary_row 'Клиенты' 'нет, только API' "$UI_AMBER"
+    fi
+
+    summary_heading 'Компоненты'
+    summary_outbound 'WARP' warp "$WARP_JSON" WireGuard
+    summary_outbound 'Psiphon' psiphon "$SOCKS_GATEWAY" SOCKS5
+    if [[ " ${FAILED[*]} " == *' optimize '* ]]; then
+        summary_row 'Оптимизация' '[!] --only optimize' "$UI_RED"
+    elif ((TUNED)); then
+        summary_row 'Лимиты ноды' 'включены'
+    fi
+    if [[ -r /proc/sys/net/ipv4/tcp_congestion_control ]]; then
+        summary_row 'TCP хоста' "$(< /proc/sys/net/ipv4/tcp_congestion_control)"
+    fi
+    if [[ -r /proc/swaps && $(< /proc/swaps) == *$'\n/dev/zram0'[[:space:]]* ]]; then
+        summary_row 'ZRAM' 'активен'
+    fi
+    if [[ -r /proc/sys/kernel/osrelease ]]; then
+        kernel=$(< /proc/sys/kernel/osrelease)
+        summary_row 'Ядро сейчас' "$kernel"
+        if [[ -s $STATE_DIR/xanmod.kernel && $(< "$STATE_DIR/xanmod.kernel") != "$kernel" ]]; then
+            summary_row 'XanMod' 'установлен, не загружен' "$UI_AMBER"
+        fi
+    fi
+
+    summary_heading 'Службы'
+    summary_row 'RemnaNode' '[OK] слушает порт API' "$UI_MINT"
+    if ((SERVICES_VERIFIED)); then
+        summary_row 'Docker' '[OK] запущен' "$UI_MINT"
+        if ((WS)); then
+            summary_row 'nginx' '[OK] TLS проверен' "$UI_MINT"
+            summary_row 'certbot.timer' '[OK] активен' "$UI_MINT"
+        fi
+    fi
+    printf '%s╰%s╯%s\n' "$UI_MINT" "$rule" "$UI_RESET"
+    printf '  %s--summary%s  Отчёт\n  %s--check%s    Проверка\n' "$UI_MINT" "$UI_RESET" "$UI_MINT" "$UI_RESET"
+}
+
 render_site() {
     cat <<'HTML'
 <!doctype html>
@@ -1467,7 +1675,8 @@ prepare_secret() {
         ((NON_INTERACTIVE == 0)) || die 'нужен --secret-file с ключом из панели'
         if ! { exec 3<>/dev/tty; } 2>/dev/null; then die 'нет терминала для ввода SECRET_KEY; укажите --secret-file'; fi
         while :; do
-            IFS= read -er -p 'SECRET_KEY из docker-compose панели (ввод виден, Ctrl+U — очистить): ' secret <&3 2>&3 || die 'ввод ключа отменён'
+            printf '  %sSECRET_KEY из панели%s (ввод виден, Ctrl+U — очистить)\n' "$UI_AMBER" "$UI_RESET" >&3
+            IFS= read -er -p '  > ' secret <&3 2>&3 || die 'ввод ключа отменён'
             if valid_secret "$secret"; then break; fi
             warn 'Не распознан ключ RemnaNode. Вставьте только значение SECRET_KEY, без имени переменной и кавычек.'
         done
@@ -1488,7 +1697,7 @@ probe_upstreams() {
     local server available=0
     for server in "$DNS_PRIMARY" "$DNS_SECONDARY"; do
         if probe_resolver "$server"; then
-            log "DNS $server: получен A-ответ"
+            ok "DNS $server: получен A-ответ"
             available=1
         else
             warn "DNS $server не вернул A-ответ. Проверьте доступ к DNS на VPS."
@@ -1534,7 +1743,7 @@ verify_resolver() {
         fi
     fi
     timeout 12 getent ahostsv4 github.com. >/dev/null || die 'Системный резолвер не разрешает github.com'
-    log "Системный DNS ($backend): $DNS_PRIMARY, резерв $DNS_SECONDARY; разрешение имён работает"
+    ok "Системный DNS ($backend): $DNS_PRIMARY, резерв $DNS_SECONDARY; разрешение имён работает"
 }
 
 # EXIT handlers use their caller's local transaction state, like rollback_deploy.
@@ -1785,7 +1994,7 @@ EOF
         wait_listener "$port" 8 || die 'не запустилась изолированная проверка WARP'
         if trace=$(socks_fetch "127.0.0.1:$port" https://www.cloudflare.com/cdn-cgi/trace); then
             grep -Exq 'warp=(on|plus)' <<< "$trace" || die 'Cloudflare ответил, но не подтвердил WARP через Xray'
-            log 'WARP: выход через WireGuard проверен из сети ноды'
+            ok 'WARP: выход через WireGuard проверен из сети ноды'
             return 0
         else
             rc=$?
@@ -1852,7 +2061,7 @@ verify_psiphon() {
         die 'ожидался только приватный слушатель Psiphon на порту 1080'
     observed=$(socks_fetch "$gateway:1080" https://checkip.amazonaws.com)
     valid_ipv4 "$observed" && [[ $observed != "$MGMT_IP" && $observed != "$CLIENT_IP" ]] || die 'не подтверждён выход Psiphon'
-    log "Psiphon: SOCKS5 $gateway:1080 проверен из сети ноды"
+    ok "Psiphon: SOCKS5 $gateway:1080 проверен из сети ноды"
 }
 
 install_psiphon() {
@@ -1950,17 +2159,18 @@ verify_install() {
     # This checks the container network, not the host's default route.
     observed=$(docker exec remnanode sh -c 'wget -q -T 10 -O - https://checkip.amazonaws.com')
     [[ $observed == "$MGMT_IP" ]] || die "egress контейнера: $observed; ожидался $MGMT_IP"
-    if (( ! WS )); then
-        log "Проверено: API RemnaNode на $MGMT_IP:$NODE_PORT, egress=$observed, публикации Xray: $INBOUND_PORTS"
-        return 0
+    if ((WS)); then
+        curl -q --noproxy '*' --fail --silent --show-error --max-time 10 \
+            --resolve "$WS_DOMAIN:443:$CLIENT_IP" "https://$WS_DOMAIN/" > "$WORK_DIR/site-response.html"
+        cmp -s "$WORK_DIR/site-response.html" "/var/www/$NAME/index.html" || die 'HTTPS ответил не сайтом этой ноды'
+        timeout 10 openssl s_client -connect "$CLIENT_IP:443" -servername "$TCP_DOMAIN" \
+            -verify_hostname "$TCP_DOMAIN" -verify_return_error -CApath /etc/ssl/certs -brief \
+            </dev/null > "$WORK_DIR/tcp-tls.log" 2>&1 || die 'проверка сертификата TCP/TLS не прошла'
+        ok "Проверено: nginx, TLS обоих доменов, API RemnaNode на порту $NODE_PORT, egress=$observed"
+    else
+        ok "Проверено: API RemnaNode на $MGMT_IP:$NODE_PORT, egress=$observed, публикации Xray: $INBOUND_PORTS"
     fi
-    curl -q --noproxy '*' --fail --silent --show-error --max-time 10 \
-        --resolve "$WS_DOMAIN:443:$CLIENT_IP" "https://$WS_DOMAIN/" > "$WORK_DIR/site-response.html"
-    cmp -s "$WORK_DIR/site-response.html" "/var/www/$NAME/index.html" || die 'HTTPS ответил не сайтом этой ноды'
-    timeout 10 openssl s_client -connect "$CLIENT_IP:443" -servername "$TCP_DOMAIN" \
-        -verify_hostname "$TCP_DOMAIN" -verify_return_error -CApath /etc/ssl/certs -brief \
-        </dev/null > "$WORK_DIR/tcp-tls.log" 2>&1 || die 'проверка сертификата TCP/TLS не прошла'
-    log "Проверено: nginx, TLS обоих доменов, API RemnaNode на порту $NODE_PORT, egress=$observed"
+    SERVICES_VERIFIED=1
 }
 
 verify_profile() {
@@ -2006,6 +2216,7 @@ reconcile_outbounds() {
         case $state in
             'true '*) ;;
             'false 0 -1'|'false -1 -1')
+                OUTBOUND_STATE=waiting
                 log 'Xray не запущен. Выходы загрузятся при старте с профилем панели. Затем выполните --check.'
                 return ;;
             *) die "Xray не работает (s6: $state). Проверьте профиль и журнал RemnaNode." ;;
@@ -2094,6 +2305,7 @@ for (const outbound of wanted) {
 }
 JS
         die 'Не удалось подтвердить локальные выходы работающего Xray. Проверьте профиль и журнал RemnaNode.'
+    OUTBOUND_STATE=active
 }
 
 save_panel() {
@@ -2169,13 +2381,12 @@ open_session() {
             die 'эта команда предназначена для WS/TCP с nginx. Без nginx используйте --check и свой профиль панели.'
         fi
         [[ $ONLY != ports || $WS == 0 ]] || die '--only ports доступен на нодах без nginx (--no-ws)'
+        section "$NAME  /  ${ONLY:-$MODE}  /  $NETWORK_MODE"
         if [[ $MODE == check-tcp ]]; then return; fi
         WORK_DIR=$(mktemp -d "$STATE_DIR/work.XXXXXXXX")
         return
     fi
-    if ((NON_INTERACTIVE == 0)); then
-        log "Remnawave Node · $OS_NAME"
-    fi
+    wizard_header
     collect_settings
     validate_settings
     check_clean_server
@@ -2475,7 +2686,7 @@ upgrade_node() {
     log "Каталог /var/log/remnanode доступен в контейнере. На VPS: $NODE_DIR/logs. Порт API: $NODE_PORT."
     if [[ $ONLY == profile ]]; then
         reconcile_outbounds apply
-        cat "$STATE_DIR/panel-summary.md"
+        show_summary
     else
         printf 'Примените профиль заново в панели, затем запустите --check для проверки процесса Xray.\n'
     fi
@@ -2677,7 +2888,7 @@ tune_network() {
     fi
     managed_dropin "$WORK_DIR/modules.conf" /etc/modules-load.d/99-remna-install.conf
     managed_dropin "$WORK_DIR/sysctl.conf" /etc/sysctl.d/99-remna-install.conf
-    log "Проверены настройки сети хоста и RemnaNode. ОЗУ: $mb МиБ; TCP: $(sysctl -n net.ipv4.tcp_congestion_control)"
+    ok "Проверены настройки сети хоста и RemnaNode. ОЗУ: $mb МиБ; TCP: $(sysctl -n net.ipv4.tcp_congestion_control)"
 }
 
 # Recalculate the mask at every boot, including after a VPS CPU resize.
@@ -2763,7 +2974,7 @@ EOF
     if ((WS)); then
         grep -Fq '/var/log/nginx/error.log' "$WORK_DIR/rotation.log" || die 'нет ротации error.log, проверьте /etc/logrotate.d/nginx'
     fi
-    log 'Ротация журналов проверена, journald ограничен. Журналы Docker: 3 × 10 МиБ.'
+    ok 'Ротация журналов проверена, journald ограничен. Журналы Docker: 3 × 10 МиБ.'
 }
 
 tune_zram() {
@@ -2792,7 +3003,7 @@ ZRAM
     swap=$(swapon --noheadings --show=NAME)
     swap=${swap//$'\n'/ }
     [[ " $swap " == *' /dev/zram0 '* ]] || die 'не подтверждена активация ZRAM'
-    log 'ZRAM активен'
+    ok 'ZRAM активен'
 }
 
 optimize_node() {
@@ -2891,7 +3102,7 @@ verify_kernel() {
         }
         END { exit !ok }
     ' "$cfg" || die "GRUB не содержит пары ядро/initramfs для $kernel. Не перезагружайте VPS."
-    log "Проверены $kernel, initramfs, драйверы сети (${nics[*]}) и запись GRUB"
+    ok "Проверены $kernel, initramfs, драйверы сети (${nics[*]}) и запись GRUB"
 }
 
 root_controller_drivers() {
@@ -2942,7 +3153,7 @@ verify_root_drivers() {
             die "Модуль $driver отсутствует в initramfs $kernel. Не перезагружайте VPS."
         fi
     done
-    log "Проверены драйверы системного диска и $fs для $kernel"
+    ok "Проверены драйверы системного диска и $fs для $kernel"
 }
 
 verify_boot() {
@@ -2968,7 +3179,7 @@ verify_boot() {
     if [[ $XANMOD == 1 ]]; then
         verify_root_drivers "$kernel"
         mv -f "$STATE_DIR/xanmod.pending" "$STATE_DIR/xanmod.kernel"
-        log "XanMod LTS $kernel установлен. После перезагрузки проверьте выбранное ядро через --check."
+        ok "XanMod LTS $kernel установлен. После перезагрузки проверьте выбранное ядро через --check."
     fi
 }
 
@@ -3115,6 +3326,7 @@ run_components() {
     if ((OPTIMIZE)); then optional_step optimize run_optimization; fi
     load_components
     PHASE=verification
+    section 'Проверка ноды'
     verify_install
     if [[ -n $SOCKS_GATEWAY && $PSIPHON == 0 && $ONLY != warp ]]; then
         optional_step psiphon verify_psiphon "$SOCKS_GATEWAY"
@@ -3126,16 +3338,23 @@ run_components() {
     else
         verify_profile "$STATE_DIR/xray-profile.json"
     fi
-    cat "$STATE_DIR/panel-summary.md"
     if ((${#FAILED[@]})); then
+        show_summary
         die "Не завершены: ${FAILED[*]}. Параметры ноды сохранены. Ядро и перезагрузка пропущены."
     fi
 }
 
 finish_install() {
     local reboot_now=''
-    if [[ -n $ONLY && $ONLY != optimize && $ONLY != xanmod ]]; then return; fi
+    # Keep the full, pipeable report at its original position. In a terminal
+    # include any just-installed kernel before offering to reboot.
+    if (( ! UI_TTY )); then show_summary; fi
+    if [[ -n $ONLY && $ONLY != optimize && $ONLY != xanmod ]]; then
+        if ((UI_TTY)); then show_summary; fi
+        return
+    fi
     if ((NON_INTERACTIVE)); then XANMOD=${XANMOD:-0}; fi
+    section 'Ядро и перезагрузка'
     if [[ $XANMOD != 0 ]]; then
         log "Ядро: $(uname -r). XanMod LTS обновляется отдельно через --only xanmod. Нужен доступ к консоли VPS."
         choose XANMOD 'Установить XanMod LTS из временного источника APT?' нет
@@ -3148,6 +3367,7 @@ finish_install() {
     fi
     PHASE=boot
     (verify_boot)
+    if ((UI_TTY)); then show_summary; fi
     if ((NON_INTERACTIVE)); then
         log 'Автоматическая перезагрузка отключена. После перезагрузки запустите --check.'
         return
@@ -3167,7 +3387,7 @@ check_xray_process() {
     if [[ $state != 'true '* ]]; then
         die "Xray не запущен (s6: $state). Примените профиль в панели и проверьте последнюю ошибку ноды."
     fi
-    log 'Процесс Xray запущен'
+    ok 'Процесс Xray запущен'
 }
 
 # Use the host network, like a client connecting to IP B. Never send the UUID
@@ -3179,14 +3399,14 @@ check_tcp() {
     mapped=$(docker port remnanode "$TCP_PORT/tcp")
     [[ $mapped == "127.0.0.1:$TCP_PORT" ]] || die "ожидалась публикация TCP на 127.0.0.1:$TCP_PORT"
     wait_listener "$TCP_PORT" 3 || die "нет слушателя Xray на $TCP_PORT. Выберите TCP inbound на ноде и примените профиль."
-    log "Xray слушает TCP $TCP_PORT, порт опубликован только на localhost"
+    ok "Xray слушает TCP $TCP_PORT, порт опубликован только на localhost"
     check_domain_dns "$TCP_DOMAIN"
-    log "DNS TCP: $CLIENT_IP, без AAAA"
-    python3 -I - "$CLIENT_IP" "$TCP_DOMAIN" "$TCP_PORT" "$NON_INTERACTIVE" <<'PY'
+    ok "DNS TCP: $CLIENT_IP, без AAAA"
+    python3 -I - "$CLIENT_IP" "$TCP_DOMAIN" "$TCP_PORT" "$NON_INTERACTIVE" "${UI_AMBER}Ссылка vless:// TCP из подписки${UI_RESET}" <<'PY'
 import socket, ssl, struct, sys, uuid
 from urllib.parse import parse_qs, urlsplit
 
-ip, domain, backend, unattended = sys.argv[1:]
+ip, domain, backend, unattended, label = sys.argv[1:]
 domain = domain.lower()
 context = ssl.create_default_context()
 
@@ -3204,7 +3424,7 @@ if unattended == '1':
 # stdin carries this Python script. Read the link directly from the terminal.
 try:
     with open('/dev/tty', encoding='utf-8') as tty, open('/dev/tty', 'w', encoding='utf-8') as screen:
-        print('Ссылка vless:// TCP из подписки (ввод виден, Ctrl+U — очистить, Enter — пропустить): ',
+        print(f'  {label} (ввод виден)\n    Ctrl+U — очистить, Enter — пропустить\n  > ',
               end='', file=screen, flush=True)
         link = tty.readline()
 except OSError:
@@ -3304,8 +3524,19 @@ check_inbound_listeners() {
         sockets=$(nsenter -t "$pid" -n ss -H "$flag" "sport = :${binding%/*}")
         awk 'NF && $4 !~ /^(127\.|\[::1\]:)/ {found=1} END {exit !found}' <<< "$sockets" ||
             die "Docker публикует $binding, но нет доступного слушателя в контейнере. Проверьте inbound профиля панели."
-        log "Контейнер слушает $binding"
+        ok "Контейнер слушает $binding"
     done
+}
+
+system_info() {
+    local kernel=$1 tcp=$2 default_qdisc=$3 active_qdiscs=$4
+    if ((UI_TTY)); then
+        section 'Система'
+        printf '    Ядро          %s\n    TCP           %s\n' "$kernel" "$tcp"
+        printf '    Очередь       %s: %s\n    По умолчанию  %s\n' "$IFACE" "$active_qdiscs" "$default_qdisc"
+    else
+        printf 'Ядро: %s | TCP: %s | Очередь по умолчанию: %s | %s: %s\n' "$kernel" "$tcp" "$default_qdisc" "$IFACE" "$active_qdiscs"
+    fi
 }
 
 check_node() {
@@ -3317,7 +3548,7 @@ check_node() {
     if (( ! WS && ${#INBOUNDS[@]} == 0 )); then
         state=$(docker exec remnanode /command/s6-svstat -o up,exitcode,signum /run/service/xray)
         case $state in
-            'true '*) log 'Процесс Xray запущен' ;;
+            'true '*) ok 'Процесс Xray запущен' ;;
             'false 0 -1'|'false -1 -1') xray_up=0; warn 'Опубликован только API. Xray ещё не запущен, активные выходы не проверены.' ;;
             *) die "Xray не работает (s6: $state). Проверьте журнал RemnaNode." ;;
         esac
@@ -3350,7 +3581,7 @@ check_node() {
     if ((WS)); then
         wait_listener "$WS_PORT" 3 || die "Xray не слушает WS $WS_PORT. Проверьте выбранные inbound."
         wait_listener "$TCP_PORT" 3 || die "Xray не слушает TCP $TCP_PORT. Проверьте выбранные inbound."
-        log "Xray слушает оба порта: WS $WS_PORT и TCP $TCP_PORT"
+        ok "Xray слушает оба порта: WS $WS_PORT и TCP $TCP_PORT"
         check_dns
     else
         check_inbound_listeners
@@ -3372,8 +3603,9 @@ check_node() {
     if [[ -e $STATE_DIR/xanmod.pending ]]; then die 'установка ядра прервана; проверьте dpkg и повторите --only xanmod'; fi
     local queues
     queues=$(tc qdisc show dev "$IFACE" | awk '$1=="qdisc" && !seen[$2]++ {print $2}' | paste -sd,)
-    printf 'Ядро: %s | TCP: %s | Очередь по умолчанию: %s | %s: %s\n' "$(uname -r)" "$(< /proc/sys/net/ipv4/tcp_congestion_control)" "$(< /proc/sys/net/core/default_qdisc)" "$IFACE" "${queues:-нет данных}"
+    system_info "$(uname -r)" "$(< /proc/sys/net/ipv4/tcp_congestion_control)" "$(< /proc/sys/net/core/default_qdisc)" "${queues:-нет данных}"
     if ((WS)); then openssl x509 -in "/etc/letsencrypt/live/$WS_DOMAIN/fullchain.pem" -noout -enddate; fi
+    if ((UI_TTY)); then ok 'Диагностика завершена.'; fi
     printf 'Для проверки пользовательского трафика используйте клиент для назначенного профиля.\n'
 }
 
@@ -3430,7 +3662,7 @@ change_ports() (
     publish_ports
     commit_publications
     trap - EXIT
-    cat "$STATE_DIR/panel-summary.md"
+    show_summary
 )
 
 rollback_second_ip() {
@@ -3569,8 +3801,8 @@ upgrade_second_ip() (
     commit_publications
     commit_routing
     trap - EXIT
-    log 'Нода переведена на два IPv4: клиентский IP B, IP A остаётся для API и выхода.'
-    cat "$STATE_DIR/panel-summary.md"
+    ok 'Нода переведена на два IPv4: клиентский IP B, IP A остаётся для API и выхода.'
+    show_summary
 )
 
 install_node() {
@@ -3599,6 +3831,7 @@ install_node() {
     if [[ $ONLY == warp || $ONLY == psiphon ]]; then check_local_mount; fi
     select_components
     if [[ $MODE == install ]]; then
+        section 'Подготовка и установка'
         PHASE=preflight
         prepare_limits
         render_all "$WORK_DIR"
@@ -3640,8 +3873,9 @@ UNIT
 
 main() {
     parse_args "$@"
+    init_ui
     case $MODE in
-        help) return ;;
+        help) banner; usage ;;
         profile)
             if [[ -r $STATE_DIR/settings.conf && -f $STATE_DIR/settings.conf && ! -L $STATE_DIR/settings.conf ]]; then
                 local requested_ws=$WS_PORT requested_tcp=$TCP_PORT

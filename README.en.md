@@ -141,6 +141,10 @@ This checks routes, DNS, the API, services, ports, active outbounds, the kernel 
 | `--profile` | Basic JSON template. Requires nginx mode. |
 | `--help` | All available options. |
 
+After installation the terminal shows network settings, ports, components and services. “Ждёт Xray” means the settings were saved but Xray has not started yet. Use `--summary` for the full Markdown report. Keep it on the node: it contains addresses and the public WS path.
+
+For monochrome output, run `NO_COLOR=1 bash ~/remna-install.sh --check`. The installer turns off styling when you redirect output or use `--non-interactive`. To preview the banner and help without installing anything, run `bash ~/remna-install.sh --help`.
+
 ### Changing ports
 
 **Only for `--no-ws`.** Changing bindings recreates the container and interrupts connections. Supply the entire list, not just the new ports:
