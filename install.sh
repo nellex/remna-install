@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Remnawave Node with nginx on a new Debian 12/13 or Ubuntu 22.04+ amd64 server.
+# Remnawave Node with optional nginx on Debian 12/13 or Ubuntu 22.04+ amd64.
 set +x
 set -Eeuo pipefail
 umask 077
 
 readonly STATE_DIR=/opt/remna-install
 readonly NODE_DIR=/opt/remnanode
-readonly -a PORT_KEYS=(NODE_PORT HTTP_PORT WS_PORT TCP_PORT)
+declare -a PORT_KEYS=(NODE_PORT HTTP_PORT WS_PORT TCP_PORT) SETTING_KEYS=() INBOUNDS=()
 readonly -A PORT_DEFAULTS=([NODE_PORT]=2112 [HTTP_PORT]=18080 [WS_PORT]=27020 [TCP_PORT]=27021)
 readonly -A PORT_LABELS=(
     [NODE_PORT]='Порт API RemnaNode для подключения панели (IP A)'
@@ -17,7 +17,7 @@ readonly -A PORT_LABELS=(
 readonly WS_UPSTREAM=/ws WS_TAG=SHARED-WS TCP_TAG=SHARED-TCP
 readonly LOCAL_CONFIG=/etc/remna-xray LOCAL_OUTBOUNDS=90-outbounds-tail.json
 readonly DNS_PRIMARY=8.8.8.8 DNS_SECONDARY=1.1.1.1
-readonly -a SETTING_KEYS=(NETWORK_MODE NAME MGMT_IP CLIENT_IP CLIENT_PREFIX IFACE CLIENT_IFACE WS_DOMAIN TCP_DOMAIN WS_PATH "${PORT_KEYS[@]}" EMAIL)
+readonly INBOUND_RULE='Порты профиля: через запятую, например 443/tcp,8443/udp, или none. Нужны уникальные пары порт/протокол (1–65535), без порта API и без 1080 при Psiphon.'
 readonly NAME_RULE='Имя ноды: от 1 до 31 символа. Начните со строчной латинской буквы, далее допустимы a-z, 0-9 и дефис.'
 readonly PORT_RULE='укажите отдельный свободный TCP-порт 1024–65535 без ведущих нулей. Для Psiphon оставьте 1080 свободным.'
 readonly NODE_IMAGE=remnawave/node@sha256:3d5fde656a36920f53c5c080f2dc821df8318f453803b07c4e5242752a549d69
@@ -28,6 +28,7 @@ SECOND_IP='' SECOND_PREFIX=''
 ROUTING='' CLIENT_GATEWAY='' ROUTE_BACKUP=''
 OS_CODENAME='' OS_NAME=''
 NODE_PORT='' HTTP_PORT='' WS_PORT='' TCP_PORT=''
+WS='' INBOUND_PORTS='' NEW_INBOUND_PORTS=''
 SECRET_FILE='' RENDER_DIR='' WORK_DIR='' MODE=install NON_INTERACTIVE=0 PHASE=arguments
 WARP='' PSIPHON='' OPTIMIZE='' ZRAM='' XANMOD='' ONLY='' TUNED=0
 WARP_PROFILE='' WARP_JSON='' SOCKS_GATEWAY=''
@@ -51,11 +52,15 @@ usage() {
 Без параметров — интерактивная установка через /dev/tty.
 SECRET_KEY и ссылка VLESS видны при вводе. Не включайте их в скриншоты и записи терминала.
 
+  --ws                   nginx, WS и TCP/TLS на 443 (по умолчанию)
+  --no-ws                RemnaNode без nginx, Certbot, доменов и шаблона WS/TCP
+  --inbound-ports LIST   с --no-ws: 443/tcp,8443/udp или none (только API по умолчанию);
+                         на клиентском IP публикуются те же порты, что в профиле панели
   --name NAME            имя ноды для панели, например node01
   --ip-mode MODE         схема сети: single — один IPv4 на всё, dual — IP A и IP B;
                          в --non-interactive без флага: dual при --client-ip, иначе single
   --mgmt-ip IP           IP A: панель и выход. По умолчанию локальный IPv4 SSH или src default route
-  --client-ip IP         IP B для dual: клиентские 80/443; должен быть выделен провайдером.
+  --client-ip IP         IP B для dual: клиентские порты; должен быть выделен провайдером.
                          Для single не нужен и должен совпадать с IP A, если указан
   --client-prefix N      маска IP B по данным провайдера; не угадывается.
                          В single префикс берётся по IP A на интерфейсе
@@ -78,7 +83,7 @@ SECRET_KEY и ссылка VLESS видны при вводе. Не включа
   --profile              вывести базовый JSON с сохранёнными портами или стандартной парой;
                          для другой пары укажите --ws-port и --tcp-port
   --summary              вывести сохранённую таблицу установленной ноды
-  --check                диагностика служб, WS Upgrade, TLS и выходов без смены настроек
+  --check                диагностика API, портов, выходов и (с nginx) WS Upgrade и TLS
   --check-tcp            проверить TCP на старой или новой ноде без изменений;
                          вставьте ссылку vless:// по запросу или нажмите Enter для пропуска
   --help                 эта справка
@@ -97,7 +102,9 @@ SECRET_KEY и ссылка VLESS видны при вводе. Не включа
   --no-warp, --no-psiphon, --no-optimize, --no-zram, --no-xanmod
                          пропустить этап, уже установленные компоненты не удалять
   --only ЭТАП            на установленной ноде: profile, logs, warp, psiphon, optimize, xanmod,
-                         second-ip, routing, dns
+                         ports, second-ip, routing, dns
+                         ports: заменить публикации --no-ws через --inbound-ports LIST;
+                         изменение портов пересоздаёт контейнер и прерывает соединения
                          routing: настроить маршруты двух карт для сохранённых IP A и B
                          dns: проверить и закрепить DNS 8.8.8.8, затем 1.1.1.1
                          profile: переход на общий профиль + логи. Пересоздаёт ноду,
@@ -106,11 +113,13 @@ SECRET_KEY и ссылка VLESS видны при вводе. Не включа
                          изменённый контейнер будет пересоздан с сохранением порта
                          second-ip: перевести single-установку на dual с новым IP B;
                          нужны --client-ip IP и (если IP ещё не настроен) --client-prefix N;
-                         до запуска A-записи обоих доменов должны указывать на IP B
+                         с nginx сначала направьте оба домена на IP B; с --no-ws
+                         перенос опубликованных портов пересоздаёт контейнер
                          (--only warp принимает те же условия, что --warp)
 
-Для общего профиля порты WS и TCP должны совпадать на всех его нодах.
-Клиентские порты 80/443 не меняются. Выбранные порты сохраняются при установке.
+С nginx клиентские порты 80/443 фиксированы. Без него входы и TLS задаёт профиль панели.
+Для общего профиля порты Xray должны совпадать на всех его нодах.
+Режим и порты сохраняются. Повторный запуск не переключает --ws и --no-ws.
 Правила для warp-out и psiphon-out (TCP) задаются в панели. Если выхода на VPS нет,
 трафик по такому правилу блокируется. Каталог xray-local не передавайте в панель.
 Установка и --only warp/psiphon заменяют заглушки в работающем Xray без перезапуска.
@@ -118,9 +127,10 @@ SECRET_KEY и ссылка VLESS видны при вводе. Не включа
 Перезагрузка — только по явному подтверждению в терминале.
 
 Только новый Debian 12/13 или Ubuntu 22.04+ amd64 или повторный запуск этой установки.
-В single-режиме один публичный IPv4 обслуживает API, клиентские 80/443 и выход DIRECT.
-Существующие nginx/remnanode без состояния этого установщика не перезаписываются.
-При установке меняется DNS (8.8.8.8, резерв 1.1.1.1), но не SSH или firewall.
+В single один IPv4 обслуживает API, клиентские порты и выход DIRECT.
+Существующая нода не перезаписывается. В режиме --no-ws чужой nginx не изменяется.
+При установке меняется DNS (8.8.8.8, резерв 1.1.1.1). SSH и правила доступа не меняются.
+Без nginx на двух картах добавляется маркировка ответов Docker для маршрута через IP B.
 Маршрутизация двух карт: основной шлюз остаётся у A, шлюз B переносится в отдельную таблицу.
 HELP
 }
@@ -138,14 +148,14 @@ parse_args() {
             --summary|--check|--check-tcp|--profile) set_mode "${1#--}"; shift; continue ;;
             --non-interactive) NON_INTERACTIVE=1; shift; continue ;;
             --configure-routing) ROUTING=1; shift; continue ;;
-            --warp|--no-warp|--psiphon|--no-psiphon|--optimize|--no-optimize|--zram|--no-zram|--xanmod|--no-xanmod)
+            --ws|--no-ws|--warp|--no-warp|--psiphon|--no-psiphon|--optimize|--no-optimize|--zram|--no-zram|--xanmod|--no-xanmod)
                 option=${1#--}; enabled=1
                 if [[ $option == no-* ]]; then option=${option#no-}; enabled=0; fi
                 option=${option^^}
                 [[ -z ${!option} ]] || die "повторный параметр $1"
                 printf -v "$option" '%s' "$enabled"
                 shift; continue ;;
-            --name|--ip-mode|--mgmt-ip|--client-ip|--client-prefix|--interface|--client-gateway|--ws-domain|--tcp-domain|--ws-path|--node-port|--http-port|--ws-port|--tcp-port|--email|--secret-file|--render|--only|--warp-profile|--psiphon-gateway)
+            --name|--ip-mode|--mgmt-ip|--client-ip|--client-prefix|--interface|--client-gateway|--ws-domain|--tcp-domain|--ws-path|--node-port|--http-port|--ws-port|--tcp-port|--inbound-ports|--email|--secret-file|--render|--only|--warp-profile|--psiphon-gateway)
                 (($# >= 2)) && [[ -n $2 && $2 != --* ]] || die "$1 требует значение" ;;
             *) die "неизвестный параметр $1" ;;
         esac
@@ -159,6 +169,9 @@ parse_args() {
                 option=${1#--}; option=${option/-/_}; option=${option^^}
                 [[ -z ${!option} ]] || die "повторный параметр $1"
                 printf -v "$option" '%s' "$2" ;;
+            --inbound-ports)
+                [[ -z $INBOUND_PORTS ]] || die 'повторный параметр --inbound-ports'
+                INBOUND_PORTS=$2 ;;
             --secret-file) SECRET_FILE=$2 ;;
             --render) set_mode render; RENDER_DIR=$2; NON_INTERACTIVE=1 ;;
             --warp-profile) WARP_PROFILE=$2 ;;
@@ -172,6 +185,14 @@ parse_args() {
         [[ -z $CLIENT_GATEWAY ]] || valid_node_ip "$CLIENT_GATEWAY" || die 'некорректный --client-gateway'
     fi
     if [[ $MODE != install && $MODE != render ]]; then
+        [[ -z $WS ]] || die '--ws и --no-ws задаются только при установке или --render'
+        if [[ $ONLY == ports ]]; then
+            [[ -n $INBOUND_PORTS ]] || die '--only ports требует --inbound-ports LIST или --inbound-ports none'
+            NEW_INBOUND_PORTS=$INBOUND_PORTS
+            INBOUND_PORTS=''
+        elif [[ -n $INBOUND_PORTS ]]; then
+            die '--inbound-ports доступен при установке, с --render или --only ports'
+        fi
         if [[ $MODE == only && $ONLY == second-ip ]]; then
             [[ -z $NETWORK_MODE$NAME$MGMT_IP$IFACE$WS_DOMAIN$TCP_DOMAIN$WS_PATH$NODE_PORT$HTTP_PORT$WS_PORT$TCP_PORT$EMAIL$SECRET_FILE ]] ||
                 die '--only second-ip принимает только параметры IP B и маршрутизации'
@@ -188,8 +209,8 @@ parse_args() {
             case $ONLY in
                 warp) WARP=1 ;; psiphon) PSIPHON=1 ;; optimize) OPTIMIZE=1 ;; xanmod) XANMOD=1 ;;
                 routing) ROUTING=1 ;;
-                logs|profile|second-ip|dns) ;;
-                *) die '--only: profile, logs, warp, psiphon, optimize, xanmod, second-ip, routing или dns' ;;
+                logs|profile|ports|second-ip|dns) ;;
+                *) die '--only: profile, logs, ports, warp, psiphon, optimize, xanmod, second-ip, routing или dns' ;;
             esac
             if [[ $ONLY == second-ip && -z $CLIENT_IP ]]; then die '--only second-ip требует --client-ip IP B'; fi
         fi
@@ -218,6 +239,24 @@ parse_args() {
     fi
 }
 
+# The two layouts have different required fields. A missing WS key is the
+# original nginx layout, not permission to change an existing installation.
+set_layout() {
+    [[ $1 == 0 || $1 == 1 ]] || die 'некорректный режим WS в settings.conf'
+    [[ -z $WS || $WS == "$1" ]] || die 'нельзя менять --ws/--no-ws на установленной ноде'
+    WS=$1
+    SETTING_KEYS=(WS NETWORK_MODE NAME MGMT_IP CLIENT_IP CLIENT_PREFIX IFACE CLIENT_IFACE)
+    if ((WS)); then
+        [[ -z $INBOUND_PORTS ]] || die '--inbound-ports требует режима --no-ws'
+        SETTING_KEYS+=(WS_DOMAIN TCP_DOMAIN WS_PATH "${PORT_KEYS[@]}" EMAIL)
+    else
+        [[ -z $WS_DOMAIN$TCP_DOMAIN$WS_PATH$EMAIL$HTTP_PORT$WS_PORT$TCP_PORT ]] ||
+            die 'с --no-ws не нужны домены, Path, email и порты nginx/WS/TCP. Используйте --inbound-ports.'
+        PORT_KEYS=(NODE_PORT)
+        SETTING_KEYS+=(NODE_PORT INBOUND_PORTS)
+    fi
+}
+
 # Public settings are data, never sourced as shell code. Only email may change in place.
 load_settings() {
     local key value
@@ -228,14 +267,16 @@ load_settings() {
         [[ ! -v saved[$key] ]] || die "повтор $key в settings.conf"
         saved[$key]=$value
     done < "$1"
-    # Legacy settings used two IPv4 addresses; newer installs record NETWORK_MODE.
-    if [[ ! -v saved[NETWORK_MODE] ]]; then saved[NETWORK_MODE]=dual; fi
-    # Older installs could only place both addresses on the management NIC.
-    if [[ ! -v saved[CLIENT_IFACE] ]]; then saved[CLIENT_IFACE]=${saved[IFACE]:-}; fi
-    # Older installations stored only NODE_PORT. A partially saved new layout is invalid.
-    if [[ ! -v saved[HTTP_PORT] && ! -v saved[WS_PORT] && ! -v saved[TCP_PORT] ]]; then
-        for key in HTTP_PORT WS_PORT TCP_PORT; do saved[$key]=${PORT_DEFAULTS[$key]}; done
+    if [[ ! -v saved[WS] ]]; then
+        saved[WS]=1
+        # Legacy installs used dual, one NIC and only stored NODE_PORT.
+        saved[NETWORK_MODE]=${saved[NETWORK_MODE]:-dual}
+        saved[CLIENT_IFACE]=${saved[CLIENT_IFACE]:-${saved[IFACE]:-}}
+        if [[ ! -v saved[HTTP_PORT] && ! -v saved[WS_PORT] && ! -v saved[TCP_PORT] ]]; then
+            for key in HTTP_PORT WS_PORT TCP_PORT; do saved[$key]=${PORT_DEFAULTS[$key]}; done
+        fi
     fi
+    set_layout "${saved[WS]}"
     for key in "${SETTING_KEYS[@]}"; do
         [[ -v saved[$key] ]] || die "нет $key в settings.conf; восстановите параметры ноды"
         if [[ -z ${!key} ]]; then
@@ -337,7 +378,10 @@ valid_node_name() {
 }
 
 port_selected() {
-    local key
+    local key binding
+    for binding in "${INBOUNDS[@]}"; do
+        if [[ ${binding%/*} == "$1" ]]; then return 0; fi
+    done
     for key in "${PORT_KEYS[@]}"; do
         if [[ $key != "${2:-}" && ${!key} == "$1" ]]; then return 0; fi
     done
@@ -358,9 +402,25 @@ validate_ports() {
     done
 }
 
+parse_inbounds() {
+    local binding port
+    local -A seen=()
+    INBOUNDS=()
+    [[ $INBOUND_PORTS != none ]] || return 0
+    [[ -n $INBOUND_PORTS && $INBOUND_PORTS != *, && $INBOUND_PORTS != *$'\n'* ]] || return 1
+    IFS=, read -r -a INBOUNDS <<< "$INBOUND_PORTS"
+    for binding in "${INBOUNDS[@]}"; do
+        [[ $binding =~ ^([1-9][0-9]{0,4})/(tcp|udp)$ ]] || return 1
+        port=${BASH_REMATCH[1]}
+        ((port <= 65535)) && [[ $port != "$NODE_PORT" && ! -v seen[$binding] ]] || return 1
+        [[ $port != 1080 || ( $PSIPHON != 1 && -z $SOCKS_GATEWAY ) ]] || return 1
+        seen[$binding]=1
+    done
+}
+
 collect_ports() {
     local key occupied
-    if ((NON_INTERACTIVE == 0)) && [[ -z $WS_PORT || -z $TCP_PORT ]]; then
+    if ((WS && NON_INTERACTIVE == 0)) && [[ -z $WS_PORT || -z $TCP_PORT ]]; then
         log 'Порты ноды. Для общего профиля используйте одну пару WS/TCP на всех нодах.'
     fi
     for key in "${PORT_KEYS[@]}"; do
@@ -764,6 +824,20 @@ address_info() {
 collect_settings() {
     local suggested='' route='' field='' existing_iface='' existing_prefix='' info
     local -a fields
+    if [[ -z $WS ]]; then
+        if ((NON_INTERACTIVE)); then WS=1; else
+            choose WS 'Настроить nginx, WebSocket и TCP/TLS? Нет — RemnaNode с портами вашего профиля' да
+        fi
+    fi
+    set_layout "$WS"
+    if ((NON_INTERACTIVE == 0)); then
+        if ((WS)); then
+            printf '%s\n' 'Домены WS и TCP должны указывать на клиентский IPv4, без AAAA.' \
+                "Оба домена попадут в публичные журналы сертификатов Let's Encrypt."
+        else
+            log 'RemnaNode без nginx. Входы и TLS задаёт профиль панели. Публикуйте только его клиентские порты.'
+        fi
+    fi
     if [[ -z $NETWORK_MODE ]] && ((NON_INTERACTIVE == 0)); then
         prompt NETWORK_MODE 'Схема сети: 1 — один IPv4, 2 — два IPv4 (IP A и IP B)' 2
     fi
@@ -836,6 +910,16 @@ collect_settings() {
         fi
     fi
     collect_ports
+    if (( ! WS )); then
+        if [[ -z $INBOUND_PORTS ]]; then
+            while :; do
+                prompt INBOUND_PORTS 'Порты Xray на клиентском IP (например 443/tcp,8443/udp; none — только API)' none
+                parse_inbounds && break
+                warn "$INBOUND_RULE"
+            done
+        fi
+        return 0
+    fi
     [[ -n $WS_DOMAIN ]] || prompt WS_DOMAIN 'Домен WebSocket (без https://)'
     [[ -n $TCP_DOMAIN ]] || prompt TCP_DOMAIN 'Домен TCP/TLS (без https://)'
     if [[ -z $WS_PATH ]]; then
@@ -860,6 +944,11 @@ validate_settings() {
     [[ $CLIENT_PREFIX =~ ^([1-9]|[12][0-9]|3[0-2])$ ]] || die 'префикс IP B: 1–32'
     local iface_pattern='^[a-zA-Z0-9_][a-zA-Z0-9_.:-]{0,14}$'
     [[ $IFACE =~ $iface_pattern && $CLIENT_IFACE =~ $iface_pattern ]] || die 'некорректное имя интерфейса'
+    if (( ! WS )); then
+        parse_inbounds || die "$INBOUND_RULE"
+        validate_ports NODE_PORT
+        return 0
+    fi
     if ! valid_domain "$WS_DOMAIN" || ! valid_domain "$TCP_DOMAIN"; then die 'некорректный домен (только ASCII / punycode, без схемы URL)'; fi
     [[ $WS_DOMAIN != "$TCP_DOMAIN" ]] || die 'для WS и TCP/TLS нужны разные домены'
     [[ $WS_PATH =~ ^/[a-zA-Z0-9/_-]{1,160}$ && $WS_PATH != *//* ]] || die 'путь WS: / и латинские буквы, цифры, дефис, подчёркивание, без //'
@@ -968,8 +1057,21 @@ server {
 EOF
 }
 
+# A single number can serve both protocols. Reserve it only once in the netns.
+container_ports() {
+    local binding ports=$NODE_PORT
+    if ((WS)); then
+        ports+=",$WS_PORT,$TCP_PORT"
+    else
+        for binding in "${INBOUNDS[@]}"; do
+            [[ ,$ports, == *,"${binding%/*}",* ]] || ports+=",${binding%/*}"
+        done
+    fi
+    printf '%s\n' "$ports"
+}
+
 render_compose() {
-    local limits='' mount='' confdir=''
+    local limits='' mount='' confdir='' binding
     # The previous layout is used only to identify an unmodified managed file.
     if [[ ${1:-} != before-shared ]]; then
         confdir="      XRAY_LOCATION_CONFDIR: $LOCAL_CONFIG
@@ -983,7 +1085,7 @@ render_compose() {
         limits="    ulimits:
       nofile: {soft: 262144, hard: 262144}
     sysctls:
-      net.ipv4.ip_local_reserved_ports: \"$NODE_PORT,$WS_PORT,$TCP_PORT\"
+      net.ipv4.ip_local_reserved_ports: \"$(container_ports)\"
       net.ipv4.udp_rmem_min: \"16384\"
       net.ipv4.udp_wmem_min: \"16384\"
 "
@@ -999,8 +1101,15 @@ ${confdir}      NODE_PORT: "$NODE_PORT"
       SECRET_KEY: "\${SECRET_KEY:?Use the SECRET_KEY supplied by your Remnawave panel}"
     ports:
       - "$MGMT_IP:$NODE_PORT:$NODE_PORT/tcp"
-      - "127.0.0.1:$WS_PORT:$WS_PORT/tcp"
-      - "127.0.0.1:$TCP_PORT:$TCP_PORT/tcp"
+EOF
+    if ((WS)); then
+        printf '      - "127.0.0.1:%s:%s/tcp"\n' "$WS_PORT" "$WS_PORT" "$TCP_PORT" "$TCP_PORT"
+    else
+        for binding in "${INBOUNDS[@]}"; do
+            printf '      - "%s:%s:%s"\n' "$CLIENT_IP" "${binding%/*}" "$binding"
+        done
+    fi
+    cat <<EOF
 ${mount}    networks: [egress]
 ${limits}    logging:
       driver: local
@@ -1014,10 +1123,56 @@ networks:
     driver_opts:
       com.docker.network.host_ipv4: "$MGMT_IP"
 EOF
+    if (( ! WS )); then printf '      com.docker.network.bridge.name: remna-node0\n'; fi
+}
+
+# A forwarded Docker reply is routed before reverse DNAT restores its source
+# to B. Match only replies to connections originally addressed to B, never
+# container-initiated traffic. The stable bridge name also survives recreation.
+render_reply_policy() {
+    cat <<'SH'
+#!/bin/bash
+set -euo pipefail
+mode=$1 client=$2 dev=$3
+mark=0x524d4e41
+pref=1059
+match=(-i remna-node0 -m conntrack --ctstate DNAT --ctdir REPLY --ctorigdst "$client" -m mark --mark 0 -j MARK --set-mark "$mark")
+rule=$(ip -N -4 rule show pref "$pref")
+if [[ $mode == stop ]]; then
+    if iptables -w 5 -t mangle -C PREROUTING "${match[@]}" 2>/dev/null; then
+        iptables -w 5 -t mangle -D PREROUTING "${match[@]}"
+    fi
+    if [[ $rule == *"fwmark $mark "* ]]; then ip -4 rule del pref "$pref" fwmark "$mark"; fi
+    exit 0
+fi
+# Reuse the provider's policy table if the VPS was already correctly routed.
+table=$(ip -N -j -4 route get 1.1.1.1 from "$client" | python3 -I -c '
+import json, sys
+route = json.load(sys.stdin)[0]
+if route.get("dev") != sys.argv[1] or not str(route.get("table", "")).isdigit():
+    sys.exit("Для ответов Docker нужна отдельная таблица маршрутов IP B")
+print(int(route["table"]))' "$dev")
+if [[ -n $rule && ! $rule =~ ^1059:[[:space:]]+from[[:space:]]+all[[:space:]]+fwmark[[:space:]]+$mark[[:space:]]+lookup[[:space:]]+$table[[:space:]]*$ ]]; then
+    echo 'Приоритет 1059 занят другим правилом.' >&2
+    exit 1
+fi
+if [[ $mode == check ]]; then
+    [[ -n $rule ]] && iptables -w 5 -t mangle -C PREROUTING "${match[@]}" || exit 1
+else
+    if [[ -z $rule ]]; then ip -4 rule add pref "$pref" fwmark "$mark" lookup "$table"; fi
+    if ! iptables -w 5 -t mangle -C PREROUTING "${match[@]}" 2>/dev/null; then
+        if ! iptables -w 5 -t mangle -A PREROUTING "${match[@]}"; then
+            if [[ -z $rule ]]; then ip -4 rule del pref "$pref" fwmark "$mark" lookup "$table"; fi
+            exit 1
+        fi
+    fi
+fi
+SH
 }
 
 render_address_unit() {
-    local action="ip address replace $CLIENT_IP/$CLIENT_PREFIX dev $IFACE"
+    local action="ip address replace $CLIENT_IP/$CLIENT_PREFIX dev $IFACE" before=docker.service
+    if ((WS)); then before="nginx.service $before"; fi
     # A separate NIC is configured by the OS. Never recreate its address on IP A's NIC.
     if [[ $CLIENT_IFACE != "$IFACE" ]]; then
         action="/bin/sh -ec 'ip -o -4 addr show dev $CLIENT_IFACE | grep -Fq \" inet $CLIENT_IP/$CLIENT_PREFIX \"'"
@@ -1027,10 +1182,16 @@ render_address_unit() {
 Description=Client address for $NAME
 Wants=network-online.target
 After=network-online.target
-Before=nginx.service docker.service
+Before=$before
 [Service]
 Type=oneshot
 ExecStart=$action
+EOF
+    if [[ $WS == 0 && $CLIENT_IFACE != "$IFACE" ]]; then
+        printf 'ExecStart=/bin/bash %s/reply-policy start %s %s\n' "$STATE_DIR" "$CLIENT_IP" "$CLIENT_IFACE"
+        printf 'ExecStop=/bin/bash %s/reply-policy stop %s %s\n' "$STATE_DIR" "$CLIENT_IP" "$CLIENT_IFACE"
+    fi
+    cat <<'EOF'
 RemainAfterExit=yes
 [Install]
 WantedBy=multi-user.target
@@ -1111,9 +1272,12 @@ render_summary() {
 
 Нода: $NAME  |  Address: $MGMT_IP  |  Node port: $NODE_PORT
 $network_note
+SECRET_KEY хранится в $NODE_DIR/.env и в отчёт не выводится.
+EOF
+    if ((WS)); then
+        cat <<EOF
 Локальные порты: nginx HTTP $HTTP_PORT | Xray WS $WS_PORT | Xray TCP $TCP_PORT
 Базовый профиль: $STATE_DIR/xray-profile.json (общий для нод с одинаковой парой WS/TCP)
-SECRET_KEY хранится в $NODE_DIR/.env и в отчёт не выводится.
 
 | Параметр | WebSocket | TCP/TLS |
 |---|---|---|
@@ -1141,9 +1305,18 @@ Mux (WebSocket, Xray JSON):
 По умолчанию — DIRECT (IP A). Правила для дополнительных выходов добавляйте
 перед последним DIRECT. Без локального выхода его тег блокирует трафик.
 EOF
+    else
+        printf 'Режим: RemnaNode без nginx. Входы и TLS настраиваются профилем панели.\n'
+        if ((${#INBOUNDS[@]})); then
+            printf 'Клиентский IP: %s | Публикации Xray: %s\n' "$CLIENT_IP" "$INBOUND_PORTS"
+        else
+            printf 'Опубликован только API. Клиентских портов нет.\n'
+        fi
+        printf 'Изменить публикации: --only ports --inbound-ports LIST (или none).\n'
+    fi
     if [[ -n $WARP_JSON ]]; then printf 'warp-out: WireGuard, приватный ключ хранится только на VPS.\n'; fi
     if [[ -n $SOCKS_GATEWAY ]]; then printf 'psiphon-out: SOCKS5 %s:1080, правила только для TCP.\n' "$SOCKS_GATEWAY"; fi
-    printf 'Повтор этапа: --only profile|logs|warp|psiphon|optimize|xanmod|second-ip|routing|dns. После применения в панели: --check.\n'
+    printf 'Повтор этапа: --only logs|warp|psiphon|optimize|xanmod|second-ip|routing|dns. После применения в панели: --check.\n'
 }
 
 render_site() {
@@ -1178,29 +1351,31 @@ render_all() {
         mkdir -p -- "$(dirname -- "$target")"
         mkdir -m 700 -- "$target" || die '--render требует новую папку'
     fi
-    render_main_nginx http > "$target/nginx-http.conf"
-    render_http > "$target/http.conf"
-    render_stream > "$target/stream.conf"
-    if [[ $NETWORK_MODE == dual ]]; then
-        render_address_unit > "$target/remna-address.service"
-    fi
     if [[ $MODE == render ]]; then
-        render_main_nginx tls > "$target/nginx.conf"
         render_compose > "$target/compose.yaml"
-        render_profile > "$target/xray-profile.json"
         mkdir -p "$target/xray-local"
         render_local_outbounds > "$target/xray-local/$LOCAL_OUTBOUNDS"
         render_summary > "$target/panel-summary.md"
         settings > "$target/settings.conf"
     fi
-    render_site > "$target/index.html"
     if [[ $NETWORK_MODE == dual ]]; then
+        render_address_unit > "$target/remna-address.service"
+        if [[ $WS == 0 && $CLIENT_IFACE != "$IFACE" ]]; then render_reply_policy > "$target/reply-policy"; fi
         cat > "$target/address-dependency.conf" <<'UNIT'
 [Unit]
 Wants=remna-address.service
 After=remna-address.service
 UNIT
     fi
+    ((WS)) || return 0
+    render_main_nginx http > "$target/nginx-http.conf"
+    render_http > "$target/http.conf"
+    render_stream > "$target/stream.conf"
+    if [[ $MODE == render ]]; then
+        render_main_nginx tls > "$target/nginx.conf"
+        render_profile > "$target/xray-profile.json"
+    fi
+    render_site > "$target/index.html"
     cat > "$target/renew-nginx" <<'HOOK'
 #!/bin/sh
 set -e
@@ -1209,17 +1384,40 @@ systemctl reload nginx
 HOOK
 }
 
+check_free_inbounds() {
+    local binding flag sockets
+    for binding in "${INBOUNDS[@]}"; do
+        [[ ,${1:-}, != *,"$binding",* ]] || continue
+        flag=-ltn
+        if [[ $binding == */udp ]]; then flag=-lun; fi
+        sockets=$(ss -H "$flag" "sport = :${binding%/*}")
+        if awk -v ip="$CLIENT_IP" '{addr=$4; sub(/:[0-9]+$/, "", addr); if (addr==ip || addr=="*" || addr=="0.0.0.0" || addr=="[::]") busy=1} END {exit !busy}' <<< "$sockets"; then
+            die "порт $binding на $CLIENT_IP уже занят"
+        fi
+    done
+}
+
 check_clean_server() {
     local occupied
-    [[ ! -L /var/www/$NAME && ! -L /var/www/$NAME/.well-known && ! -L /var/www/$NAME/.well-known/acme-challenge ]] || die 'нужен каталог сайта без символических ссылок'
+    if ((WS)); then
+        [[ ! -L /var/www/$NAME && ! -L /var/www/$NAME/.well-known && ! -L /var/www/$NAME/.well-known/acme-challenge ]] || die 'нужен каталог сайта без символических ссылок'
+    fi
     if [[ -s $STATE_DIR/settings.conf ]]; then return; fi
-    [[ ! -e /var/www/$NAME ]] || die 'каталог сайта занят; выберите другое имя ноды'
-    [[ ! -e /etc/nginx/nginx.conf && ! -L /etc/nginx/nginx.conf && ! -e $NODE_DIR && ! -e $STATE_DIR/panel-summary.md ]] ||
-        die 'на сервере уже есть nginx или remnanode; используйте новый сервер'
+    if ((WS)); then
+        [[ ! -e /var/www/$NAME ]] || die 'каталог сайта занят; выберите другое имя ноды'
+        [[ ! -e /etc/nginx/nginx.conf && ! -L /etc/nginx/nginx.conf ]] || die 'на сервере уже есть nginx; используйте новый сервер'
+    fi
+    [[ ! -e $NODE_DIR && ! -e $STATE_DIR/panel-summary.md ]] || die 'на сервере уже есть remnanode; используйте новый сервер'
     if command -v docker >/dev/null && docker container inspect remnanode >/dev/null 2>&1; then
         die 'контейнер remnanode уже существует'
     fi
-    occupied=$(ss -H -ltn "( sport = :80 or sport = :443 or sport = :$NODE_PORT or sport = :$HTTP_PORT or sport = :$WS_PORT or sport = :$TCP_PORT )")
+    if ((WS)); then
+        occupied=$(ss -H -ltn "( sport = :80 or sport = :443 or sport = :$NODE_PORT or sport = :$HTTP_PORT or sport = :$WS_PORT or sport = :$TCP_PORT )")
+    else
+        if ip link show remna-node0 >/dev/null 2>&1; then die 'интерфейс remna-node0 уже занят'; fi
+        check_free_inbounds
+        occupied=$(ss -H -ltn "sport = :$NODE_PORT")
+    fi
     [[ -z $occupied ]] || die 'порт будущей ноды уже занят; существующие службы не останавливались'
 }
 
@@ -1707,28 +1905,55 @@ load_components() {
     if [[ -e $STATE_DIR/limits.enabled ]]; then TUNED=1; fi
 }
 
+verify_publications() {
+    # Inspect actual bindings, not just the requested Compose configuration.
+    docker inspect -f '{{json .NetworkSettings.Ports}}' remnanode | python3 -I -c '
+import json, sys
+api_ip, api_port, client_ip, *bindings = sys.argv[1:]
+expected = {api_port+"/tcp": [{"HostIp": api_ip, "HostPort": api_port}]}
+for binding in bindings:
+    expected[binding] = [{"HostIp": client_ip, "HostPort": binding.split("/")[0]}]
+actual = {k: v for k, v in json.load(sys.stdin).items() if v}
+if actual != expected:
+    sys.exit("Публикации контейнера не совпали с настройками. Проверьте docker port remnanode.")
+' "$MGMT_IP" "$NODE_PORT" "$CLIENT_IP" "${INBOUNDS[@]}"
+}
+
 verify_install() {
     local observed state port
     systemctl is-active --quiet docker
-    nginx -t
-    systemctl is-active --quiet nginx
     if [[ $NETWORK_MODE == dual ]]; then
         systemctl is-active --quiet remna-address.service
         [[ $(address_info "$CLIENT_IP") == "$CLIENT_IFACE $CLIENT_PREFIX" ]] || die "Проверьте IP B на $CLIENT_IFACE"
-        if [[ $CLIENT_IFACE != "$IFACE" ]]; then routing_plan check; fi
+        if [[ $CLIENT_IFACE != "$IFACE" ]]; then
+            routing_plan check
+            if (( ! WS )); then
+                bash "$STATE_DIR/reply-policy" check "$CLIENT_IP" "$CLIENT_IFACE" || die 'проверьте маршрутизацию ответов Docker через IP B'
+            fi
+        fi
     fi
-    systemctl is-active --quiet certbot.timer
     state=$(docker inspect --format '{{.State.Running}}' remnanode)
     [[ $state == true ]] || die 'remnanode не запущен'
-    [[ $(docker port remnanode "$NODE_PORT/tcp") == "$MGMT_IP:$NODE_PORT" ]] || die 'API должен быть опубликован только на IP A'
-    for port in "$WS_PORT" "$TCP_PORT"; do
-        [[ $(docker port remnanode "$port/tcp") == "127.0.0.1:$port" ]] || die "порт $port должен быть опубликован только на localhost"
-    done
+    if ((WS)); then
+        nginx -t
+        systemctl is-active --quiet nginx
+        systemctl is-active --quiet certbot.timer
+        [[ $(docker port remnanode "$NODE_PORT/tcp") == "$MGMT_IP:$NODE_PORT" ]] || die 'API должен быть опубликован только на IP A'
+        for port in "$WS_PORT" "$TCP_PORT"; do
+            [[ $(docker port remnanode "$port/tcp") == "127.0.0.1:$port" ]] || die "порт $port должен быть опубликован только на localhost"
+        done
+    else
+        verify_publications
+    fi
     wait_listener "$NODE_PORT" 30 ||
         die 'API RemnaNode не открыл порт в течение 30 секунд; проверьте SECRET_KEY и docker logs remnanode'
     # This checks the container network, not the host's default route.
     observed=$(docker exec remnanode sh -c 'wget -q -T 10 -O - https://checkip.amazonaws.com')
     [[ $observed == "$MGMT_IP" ]] || die "egress контейнера: $observed; ожидался $MGMT_IP"
+    if (( ! WS )); then
+        log "Проверено: API RemnaNode на $MGMT_IP:$NODE_PORT, egress=$observed, публикации Xray: $INBOUND_PORTS"
+        return 0
+    fi
     curl -q --noproxy '*' --fail --silent --show-error --max-time 10 \
         --resolve "$WS_DOMAIN:443:$CLIENT_IP" "https://$WS_DOMAIN/" > "$WORK_DIR/site-response.html"
     cmp -s "$WORK_DIR/site-response.html" "/var/www/$NAME/index.html" || die 'HTTPS ответил не сайтом этой ноды'
@@ -1739,10 +1964,15 @@ verify_install() {
 }
 
 verify_profile() {
-    local -a config=(-c stdin:)
-    if [[ -n ${2:-} ]]; then config+=(-confdir "$2"); fi
-    docker exec -i remnanode xray run -test -format json "${config[@]}" < "$1" >/dev/null 2>&1 ||
-        die 'Xray не принял профиль с локальными выходами. Проверьте конфигурацию ноды.'
+    local dir=${2:-$LOCAL_CONFIG}
+    if ((WS)); then
+        docker exec -i remnanode xray run -test -format json -c stdin: -confdir "$dir" < "$1" >/dev/null 2>&1 ||
+            die 'Xray не принял профиль с локальными выходами. Проверьте конфигурацию ноды.'
+    else
+        # Only the panel owns the inbounds. Validate the actual local tail in isolation.
+        docker exec remnanode xray run -test -format json -confdir "$dir" >/dev/null 2>&1 ||
+            die 'Xray не принял локальные выходы ноды.'
+    fi
 }
 
 # Stage inside the mounted directory. Xray scans only its top level, so a failed
@@ -1868,15 +2098,17 @@ JS
 
 save_panel() {
     local profile=$WORK_DIR/xray-profile.json report=$WORK_DIR/panel-summary.md
-    render_profile > "$profile"
     render_summary > "$report"
-    if [[ -s $STATE_DIR/xray-profile.json ]] && ! cmp -s "$profile" "$STATE_DIR/xray-profile.json"; then
-        install -m 600 "$STATE_DIR/xray-profile.json" "$WORK_DIR/previous.profile"
-        install -m 600 "$WORK_DIR/previous.profile" "$STATE_DIR/xray-profile.previous.json"
+    if ((WS)); then
+        render_profile > "$profile"
+        if [[ -s $STATE_DIR/xray-profile.json ]] && ! cmp -s "$profile" "$STATE_DIR/xray-profile.json"; then
+            install -m 600 "$STATE_DIR/xray-profile.json" "$WORK_DIR/previous.profile"
+            install -m 600 "$WORK_DIR/previous.profile" "$STATE_DIR/xray-profile.previous.json"
+        fi
     fi
     sync_local_outbounds "$profile"
     if [[ $ONLY == profile ]]; then migrate_http; fi
-    mv -f "$profile" "$STATE_DIR/xray-profile.json"
+    if ((WS)); then mv -f "$profile" "$STATE_DIR/xray-profile.json"; fi
     mv -f "$report" "$STATE_DIR/panel-summary.md"
 }
 
@@ -1930,17 +2162,19 @@ open_session() {
         load_components
     fi
     if [[ $MODE != install ]]; then
-        [[ -s $STATE_DIR/settings.conf && -s $STATE_DIR/panel-summary.md && -s $STATE_DIR/xray-profile.json && -s $NODE_DIR/compose.yaml && -s $NODE_DIR/.env ]] ||
+        [[ -s $STATE_DIR/settings.conf && -s $STATE_DIR/panel-summary.md && ( $WS == 0 || -s $STATE_DIR/xray-profile.json ) && -s $NODE_DIR/compose.yaml && -s $NODE_DIR/.env ]] ||
             die 'нужна завершённая установка этим скриптом'
         validate_settings
+        if [[ $WS == 0 && ( $MODE == check-tcp || $ONLY == profile ) ]]; then
+            die 'эта команда предназначена для WS/TCP с nginx. Без nginx используйте --check и свой профиль панели.'
+        fi
+        [[ $ONLY != ports || $WS == 0 ]] || die '--only ports доступен на нодах без nginx (--no-ws)'
         if [[ $MODE == check-tcp ]]; then return; fi
         WORK_DIR=$(mktemp -d "$STATE_DIR/work.XXXXXXXX")
         return
     fi
     if ((NON_INTERACTIVE == 0)); then
-        log "Remnawave Node · nginx · $OS_NAME"
-        printf '%s\n' 'Можно использовать один или два публичных IPv4. Домены должны указывать на клиентский IPv4 (в single — единый), без AAAA.' \
-            "Оба домена попадут в публичные журналы сертификатов Let's Encrypt."
+        log "Remnawave Node · $OS_NAME"
     fi
     collect_settings
     validate_settings
@@ -1953,7 +2187,8 @@ open_session() {
 install_dependencies() {
     local -a packages=()
     if [[ $MODE == install ]]; then
-        packages+=(ca-certificates curl openssl nginx libnginx-mod-stream certbot)
+        packages+=(ca-certificates curl)
+        if ((WS)); then packages+=(openssl nginx libnginx-mod-stream certbot); else packages+=(iptables); fi
     fi
     if ((OPTIMIZE)); then packages+=(procps util-linux iproute2); fi
     if [[ $MODE == install ]] || { [[ $ONLY == logs || $ONLY == profile || $ONLY == optimize ]] && ! command -v logrotate >/dev/null; }; then
@@ -2008,15 +2243,16 @@ prepare_compose() {
 }
 
 prepare_limits() {
-    local before=$TUNED current_tuned mode tuned stock
+    local current_tuned mode tuned stock
     local -a variants=()
     if ((OPTIMIZE && ! TUNED)); then
-        render_main_nginx tls > "$WORK_DIR/old-nginx.conf"
+        if ((WS)); then render_main_nginx tls > "$WORK_DIR/old-nginx.conf"; fi
         TUNED=1
     fi
+    prepare_compose
+    ((WS)) || return 0
     current_tuned=$TUNED
     render_main_nginx tls > "$WORK_DIR/nginx.conf"
-    prepare_compose "$before"
     if [[ -s $STATE_DIR/panel-summary.md ]]; then
         # Accept both generated TLS variants to recover from an earlier interrupted limits update.
         for tuned in 0 1; do
@@ -2193,7 +2429,7 @@ deploy_node() (
     check_node_logs
     check_local_mount
     if [[ $ONLY == profile ]]; then save_panel; fi
-    if [[ $ONLY == optimize ]]; then
+    if [[ $ONLY == optimize && $WS == 1 ]]; then
         install -m 644 "$WORK_DIR/nginx.conf" /etc/nginx/nginx.conf
         if ! systemctl reload nginx; then
             install -m 644 "$WORK_DIR/old-nginx.conf" /etc/nginx/nginx.conf
@@ -2218,7 +2454,7 @@ migrate_http() {
 upgrade_node() {
     local current=/etc/nginx/conf.d/remna-node.conf
     PHASE=$ONLY
-    prepare_compose "$TUNED"
+    prepare_compose
     if [[ $ONLY == profile ]]; then
         [[ -s $current ]] || die 'не найден конфиг nginx этой ноды'
         render_http > "$WORK_DIR/http.conf"
@@ -2251,9 +2487,23 @@ save_previous_main_nginx() {
     fi
 }
 
+install_address_service() {
+    local unit
+    if [[ -f $WORK_DIR/reply-policy ]]; then
+        protect_config "$STATE_DIR/reply-policy" "$WORK_DIR/reply-policy"
+        install -m 700 "$WORK_DIR/reply-policy" "$STATE_DIR/reply-policy"
+    fi
+    install -m 644 "$WORK_DIR/remna-address.service" /etc/systemd/system/remna-address.service
+    local -a units=(docker)
+    if ((WS)); then units+=(nginx); fi
+    for unit in "${units[@]}"; do
+        install -D -m 644 "$WORK_DIR/address-dependency.conf" "/etc/systemd/system/$unit.service.d/remna-address.conf"
+    done
+    systemctl daemon-reload
+    systemctl enable --now remna-address.service
+}
+
 install_core() {
-    local previous=0
-    if [[ -s $STATE_DIR/panel-summary.md || -f $STATE_DIR/nginx.cutover ]]; then previous=1; fi
     docker compose version >/dev/null
     mkdir -p -- "$NODE_DIR"
     chmod 700 -- "$NODE_DIR"
@@ -2261,19 +2511,21 @@ install_core() {
     PHASE=network
     if [[ $NETWORK_MODE == dual ]]; then
         log "Клиентский IP B на $CLIENT_IFACE, основной выход через IP A на $IFACE"
-        install -m 644 "$WORK_DIR/remna-address.service" /etc/systemd/system/remna-address.service
-        install -d -m 755 /etc/systemd/system/nginx.service.d /etc/systemd/system/docker.service.d
-        install -m 644 "$WORK_DIR/address-dependency.conf" /etc/systemd/system/nginx.service.d/remna-address.conf
-        install -m 644 "$WORK_DIR/address-dependency.conf" /etc/systemd/system/docker.service.d/remna-address.conf
-        systemctl daemon-reload
-        systemctl enable --now remna-address.service
+        install_address_service
         if [[ $CLIENT_IFACE == "$IFACE" && -z $(address_info "$CLIENT_IP") ]]; then ip address replace "$CLIENT_IP/$CLIENT_PREFIX" dev "$IFACE"; fi
         [[ $(address_info "$CLIENT_IP") == "$CLIENT_IFACE $CLIENT_PREFIX" ]] || die 'не удалось подтвердить IP B и его префикс'
     else
         log "Режим single: используется один IPv4 $MGMT_IP, IP B не добавляется"
     fi
     systemctl enable --now docker
+    if ((WS)); then install_nginx; fi
+    PHASE=remnanode
+    deploy_node
+}
 
+install_nginx() {
+    local previous=0
+    if [[ -s $STATE_DIR/panel-summary.md || -f $STATE_DIR/nginx.cutover ]]; then previous=1; fi
     PHASE='nginx-http'
     install -d -m 755 /etc/nginx/stream-conf.d "/var/www/$NAME/.well-known/acme-challenge"
     if [[ ! -f $STATE_DIR/original-nginx.conf ]]; then
@@ -2307,15 +2559,12 @@ install_core() {
         systemctl reload nginx
     fi
     systemctl enable --now certbot.timer
-
-    PHASE=remnanode
-    deploy_node
 }
 
 # An independent optimization run must not replace hand-edited nginx/Compose files.
 enable_limits() {
     prepare_limits
-    nginx -t -c "$WORK_DIR/nginx.conf"
+    if ((WS)); then nginx -t -c "$WORK_DIR/nginx.conf"; fi
     deploy_node
 }
 
@@ -2341,9 +2590,11 @@ socket_limit() {
 
 reserved_ports() {
     local current=$1 low=$2 high=$3 port range start end
-    local -a existing
+    local -a existing ports
     IFS=, read -ra existing <<< "$current"
-    for port in "$NODE_PORT" "$WS_PORT" "$TCP_PORT" "$HTTP_PORT" 1080; do
+    IFS=, read -ra ports <<< "$(container_ports)"
+    if ((WS)); then ports+=("$HTTP_PORT"); fi
+    for port in "${ports[@]}" 1080; do
         if ((port < low || port > high)); then continue; fi
         for range in "${existing[@]}"; do
             start=${range%-*}; end=${range#*-}
@@ -2509,8 +2760,10 @@ EOF
     fi
     # Use Debian's nginx policy and Docker's capped local driver. No competing glob.
     logrotate -d /etc/logrotate.conf > "$WORK_DIR/rotation.log" 2>&1 || die 'ошибка logrotate, проверьте logrotate -d /etc/logrotate.conf'
-    grep -Fq '/var/log/nginx/error.log' "$WORK_DIR/rotation.log" || die 'нет ротации error.log, проверьте /etc/logrotate.d/nginx'
-    log 'Ротация nginx проверена, journald ограничен. Журналы Docker: 3 × 10 МиБ.'
+    if ((WS)); then
+        grep -Fq '/var/log/nginx/error.log' "$WORK_DIR/rotation.log" || die 'нет ротации error.log, проверьте /etc/logrotate.d/nginx'
+    fi
+    log 'Ротация журналов проверена, journald ограничен. Журналы Docker: 3 × 10 МиБ.'
 }
 
 tune_zram() {
@@ -3041,16 +3294,41 @@ print(f'WebSocket: HTTP 101 через {ip}:443, nginx и Xray. Без пров�
 PY
 }
 
+check_inbound_listeners() {
+    local binding sockets flag pid
+    ((${#INBOUNDS[@]})) || return 0
+    pid=$(node_pid)
+    for binding in "${INBOUNDS[@]}"; do
+        flag=-ltn
+        if [[ $binding == */udp ]]; then flag=-lun; fi
+        sockets=$(nsenter -t "$pid" -n ss -H "$flag" "sport = :${binding%/*}")
+        awk 'NF && $4 !~ /^(127\.|\[::1\]:)/ {found=1} END {exit !found}' <<< "$sockets" ||
+            die "Docker публикует $binding, но нет доступного слушателя в контейнере. Проверьте inbound профиля панели."
+        log "Контейнер слушает $binding"
+    done
+}
+
 check_node() {
     PHASE=diagnostics
-    local backend
+    local backend state xray_up=1
     backend=$(resolver_backend)
     probe_upstreams
     verify_resolver "$backend"
-    check_xray_process
+    if (( ! WS && ${#INBOUNDS[@]} == 0 )); then
+        state=$(docker exec remnanode /command/s6-svstat -o up,exitcode,signum /run/service/xray)
+        case $state in
+            'true '*) log 'Процесс Xray запущен' ;;
+            'false 0 -1'|'false -1 -1') xray_up=0; warn 'Опубликован только API. Xray ещё не запущен, активные выходы не проверены.' ;;
+            *) die "Xray не работает (s6: $state). Проверьте журнал RemnaNode." ;;
+        esac
+    else
+        check_xray_process
+    fi
     local has_local=0 shared_profile=0 exits=$NODE_DIR/xray-local/$LOCAL_OUTBOUNDS
     if grep -Fq 'XRAY_LOCATION_CONFDIR:' "$NODE_DIR/compose.yaml"; then has_local=1; fi
-    if [[ -s $STATE_DIR/xray-profile.json ]] && grep -Eq "\"tag\"[[:space:]]*:[[:space:]]*\"$WS_TAG\"" "$STATE_DIR/xray-profile.json"; then
+    if (( ! WS )); then
+        ((has_local)) && [[ -s $exits ]] || die 'Нет подключения локальных выходов. Проверьте Compose и каталог xray-local.'
+    elif [[ -s $STATE_DIR/xray-profile.json ]] && grep -Eq "\"tag\"[[:space:]]*:[[:space:]]*\"$WS_TAG\"" "$STATE_DIR/xray-profile.json"; then
         shared_profile=1
     fi
     if ((shared_profile && has_local == 0)); then
@@ -3062,25 +3340,29 @@ check_node() {
         if [[ -f $exits ]]; then
             render_local_outbounds > "$WORK_DIR/expected-outbounds.json"
             cmp -s "$WORK_DIR/expected-outbounds.json" "$exits" || die 'Локальные выходы расходятся с сохранёнными настройками. Проверьте xray-local.'
-            reconcile_outbounds check
+            if ((xray_up)); then reconcile_outbounds check; fi
         elif ((shared_profile)); then
             die 'Нет файла локальных выходов. Восстановите его через --only profile.'
         fi
     else
         warn 'Прежняя установка: нет постоянного каталога /var/log/remnanode. Для файловых логов нужен --only logs или --only profile.'
     fi
-    wait_listener "$WS_PORT" 3 || die "Xray не слушает WS $WS_PORT. Проверьте выбранные inbound."
-    wait_listener "$TCP_PORT" 3 || die "Xray не слушает TCP $TCP_PORT. Проверьте выбранные inbound."
-    log "Xray слушает оба порта: WS $WS_PORT и TCP $TCP_PORT"
-    check_dns
+    if ((WS)); then
+        wait_listener "$WS_PORT" 3 || die "Xray не слушает WS $WS_PORT. Проверьте выбранные inbound."
+        wait_listener "$TCP_PORT" 3 || die "Xray не слушает TCP $TCP_PORT. Проверьте выбранные inbound."
+        log "Xray слушает оба порта: WS $WS_PORT и TCP $TCP_PORT"
+        check_dns
+    else
+        check_inbound_listeners
+    fi
     verify_install
-    check_ws_upgrade
+    if ((WS)); then check_ws_upgrade; fi
     verify_profile "$STATE_DIR/xray-profile.json"
     if [[ -n $SOCKS_GATEWAY ]]; then verify_psiphon "$SOCKS_GATEWAY"; fi
     # Do not bring up a second tunnel with the live device key: WireGuard roaming
     # could redirect traffic away from the Xray instance managed by the panel.
     if [[ -z $WARP_JSON && -s $STATE_DIR/wgcf-account.toml ]]; then
-        warn 'WARP: регистрация сохранена, но выход не активирован. После перехода на общий профиль повторите --only warp.'
+        warn 'WARP: регистрация сохранена, но выход не активирован. Повторите --only warp.'
     fi
     if [[ -s $STATE_DIR/xanmod.kernel ]]; then
         local installed
@@ -3091,9 +3373,65 @@ check_node() {
     local queues
     queues=$(tc qdisc show dev "$IFACE" | awk '$1=="qdisc" && !seen[$2]++ {print $2}' | paste -sd,)
     printf 'Ядро: %s | TCP: %s | Очередь по умолчанию: %s | %s: %s\n' "$(uname -r)" "$(< /proc/sys/net/ipv4/tcp_congestion_control)" "$(< /proc/sys/net/core/default_qdisc)" "$IFACE" "${queues:-нет данных}"
-    openssl x509 -in "/etc/letsencrypt/live/$WS_DOMAIN/fullchain.pem" -noout -enddate
-    printf 'Для проверки пользовательского трафика подключите VLESS-клиент через панель.\n'
+    if ((WS)); then openssl x509 -in "/etc/letsencrypt/live/$WS_DOMAIN/fullchain.pem" -noout -enddate; fi
+    printf 'Для проверки пользовательского трафика используйте клиент для назначенного профиля.\n'
 }
+
+# Only change publications generated by this installer. The same transaction
+# moves them to IP B or changes the set of ports on the current client IP.
+check_managed_compose() {
+    [[ ! -L $NODE_DIR/compose.yaml ]] || die 'compose.yaml не должен быть символической ссылкой'
+    render_compose > "$WORK_DIR/expected.yaml"
+    cmp -s "$WORK_DIR/expected.yaml" "$NODE_DIR/compose.yaml" || die 'compose.yaml изменён вручную. Публикации не изменены.'
+    check_compose_owner
+}
+
+publish_ports() {
+    render_compose > "$WORK_DIR/compose.yaml"
+    if ! cmp -s "$WORK_DIR/compose.yaml" "$NODE_DIR/compose.yaml"; then
+        warn 'Меняю публикации. Пересоздание RemnaNode прервёт активные подключения.'
+        deploy_node
+    fi
+    verify_install
+    if [[ -n $SOCKS_GATEWAY ]]; then verify_psiphon "$SOCKS_GATEWAY"; fi
+}
+
+rollback_publications() {
+    if [[ -s $WORK_DIR/previous.yaml && ! -e $WORK_DIR/rollback.done ]]; then
+        (rollback_deploy 1) || :
+    fi
+    if ((settings_committed)); then restore_file "$settings_backup" "$STATE_DIR/settings.conf" 600; fi
+    if ((summary_committed)); then restore_file "$summary_backup" "$STATE_DIR/panel-summary.md" 600; fi
+}
+
+commit_publications() {
+    mv -f "$WORK_DIR/settings.new" "$STATE_DIR/settings.conf"
+    settings_committed=1
+    mv -f "$WORK_DIR/summary.new" "$STATE_DIR/panel-summary.md"
+    summary_committed=1
+}
+
+stage_publications() {
+    render_summary > "$WORK_DIR/summary.new"
+    settings > "$WORK_DIR/settings.new"
+    install -m 600 "$STATE_DIR/settings.conf" "$settings_backup"
+    install -m 600 "$STATE_DIR/panel-summary.md" "$summary_backup"
+}
+
+change_ports() (
+    local old=$INBOUND_PORTS settings_committed=0 summary_committed=0
+    local settings_backup=$WORK_DIR/settings.old summary_backup=$WORK_DIR/summary.old
+    check_managed_compose
+    INBOUND_PORTS=$NEW_INBOUND_PORTS
+    validate_settings
+    check_free_inbounds "$old"
+    stage_publications
+    trap 'rollback_publications' EXIT
+    publish_ports
+    commit_publications
+    trap - EXIT
+    cat "$STATE_DIR/panel-summary.md"
+)
 
 rollback_second_ip() {
     local status=$1
@@ -3108,17 +3446,18 @@ rollback_second_ip() {
             warn 'Не удалось вернуть старые конфиги nginx. Проверьте nginx -t.'
         fi
     fi
-    if ((settings_committed)); then
-        install -m 600 "$settings_backup" "$STATE_DIR/settings.conf"
-    fi
-    if ((summary_committed)); then
-        install -m 600 "$summary_backup" "$STATE_DIR/panel-summary.md"
-    fi
+    rollback_publications
     if ((service_started)); then
         systemctl disable --now remna-address.service >/dev/null 2>&1 || warn 'Не удалось остановить remna-address.service'
     fi
-    if ((deps_installed)); then rm -f -- "$nginx_dropin" "$docker_dropin"; fi
-    if ((unit_installed)); then rm -f -- "$address_unit"; fi
+    if ((deps_installed)); then
+        rm -f -- "$docker_dropin"
+        if ((WS)); then rm -f -- "$nginx_dropin"; fi
+    fi
+    if ((unit_installed)); then
+        rm -f -- "$address_unit"
+        if [[ -f $WORK_DIR/reply-policy ]]; then rm -f -- "$STATE_DIR/reply-policy"; fi
+    fi
     if ((unit_installed || deps_installed)); then
         systemctl daemon-reload || warn 'Не удалось перечитать systemd после отката'
     fi
@@ -3127,13 +3466,15 @@ rollback_second_ip() {
             warn "Не удалось удалить добавленный $new_ip/$new_prefix с интерфейса $IFACE"
     fi
     rollback_routing
-    warn "Прежние параметры single сохранены. Если A-записи доменов уже указывали на IP B $new_ip, верните их на IP A $MGMT_IP."
-    warn 'Контейнер RemnaNode не перезапускался.'
+    if ((WS)); then
+        warn "Если A-записи доменов уже указывали на IP B $new_ip, верните их на IP A $MGMT_IP."
+        warn 'Контейнер RemnaNode не перезапускался.'
+    fi
     exit "$status"
 }
 
-# Convert a working single-IP node to IP A for the panel/egress and IP B for
-# clients. RemnaNode and the Xray profile keep running throughout the migration.
+# With nginx, move the listeners without touching RemnaNode. With published
+# container ports, Docker has to recreate the container to change the host IP.
 upgrade_second_ip() (
     local new_ip=$SECOND_IP new_prefix=$SECOND_PREFIX
     local http_conf=/etc/nginx/conf.d/remna-node.conf
@@ -3146,8 +3487,8 @@ upgrade_second_ip() (
     local configs_installed=0 settings_committed=0 summary_committed=0
     local http_backup=$WORK_DIR/second-ip.http.old
     local stream_backup=$WORK_DIR/second-ip.stream.old
-    local settings_backup=$WORK_DIR/second-ip.settings.old
-    local summary_backup=$WORK_DIR/second-ip.summary.old
+    local settings_backup=$WORK_DIR/settings.old summary_backup=$WORK_DIR/summary.old
+    local -a owned=("$address_unit" "$docker_dropin")
 
     [[ -s $STATE_DIR/settings.conf && -s $STATE_DIR/panel-summary.md && -s $NODE_DIR/compose.yaml && -s $NODE_DIR/.env ]] ||
         die 'нужна завершённая установка этим скриптом'
@@ -3168,76 +3509,67 @@ upgrade_second_ip() (
         [[ -n $new_prefix ]] || die 'укажите --client-prefix N для IP B по данным провайдера'
     fi
     [[ $new_prefix =~ ^([1-9]|[12][0-9]|3[0-2])$ ]] || die 'префикс IP B: 1–32'
-    [[ -s $http_conf && ! -L $http_conf && -s $stream_conf && ! -L $stream_conf ]] ||
-        die 'не найдены конфиги nginx этой установки'
-    for path in "$address_unit" "$nginx_dropin" "$docker_dropin"; do
+    systemctl is-active --quiet docker || die 'docker не запущен; переход отменён'
+    if ((WS)); then
+        owned+=("$nginx_dropin")
+        [[ -s $http_conf && ! -L $http_conf && -s $stream_conf && ! -L $stream_conf ]] ||
+            die 'не найдены конфиги nginx этой установки'
+        systemctl is-active --quiet nginx || die 'nginx не запущен; переход отменён'
+        render_http > "$WORK_DIR/second-ip.http-single.expected"
+        render_stream > "$WORK_DIR/second-ip.stream-single.expected"
+        cmp -s "$http_conf" "$WORK_DIR/second-ip.http-single.expected" ||
+            die 'конфиг nginx изменён вручную; переход отменён, чтобы не перезаписать правки'
+        cmp -s "$stream_conf" "$WORK_DIR/second-ip.stream-single.expected" ||
+            die 'stream-конфиг nginx изменён вручную; переход отменён'
+        install -m 600 "$http_conf" "$http_backup"
+        install -m 600 "$stream_conf" "$stream_backup"
+    else
+        check_managed_compose
+    fi
+    if [[ $WS == 0 && $CLIENT_IFACE != "$IFACE" ]]; then owned+=("$STATE_DIR/reply-policy"); fi
+    for path in "${owned[@]}"; do
         [[ ! -L $path && ! -e $path ]] || die "переход отменён: $path уже существует"
     done
-    systemctl is-active --quiet nginx || die 'nginx не запущен; переход отменён'
-    systemctl is-active --quiet docker || die 'docker не запущен; переход отменён'
-    render_http > "$WORK_DIR/second-ip.http-single.expected"
-    render_stream > "$WORK_DIR/second-ip.stream-single.expected"
-    cmp -s "$http_conf" "$WORK_DIR/second-ip.http-single.expected" ||
-        die 'конфиг nginx изменён вручную; переход отменён, чтобы не перезаписать правки'
-    cmp -s "$stream_conf" "$WORK_DIR/second-ip.stream-single.expected" ||
-        die 'stream-конфиг nginx изменён вручную; переход отменён'
 
     # Render all candidates before touching live services.
     NETWORK_MODE=dual
     CLIENT_IP=$new_ip
     CLIENT_PREFIX=$new_prefix
     validate_settings
-    render_http > "$WORK_DIR/second-ip.http.new"
-    render_stream > "$WORK_DIR/second-ip.stream.new"
-    render_summary > "$WORK_DIR/second-ip.summary.new"
-    settings > "$WORK_DIR/second-ip.settings.new"
-    render_address_unit > "$WORK_DIR/second-ip.address-new.service"
-    cat > "$WORK_DIR/second-ip.dependency-new.conf" <<'UNIT'
-[Unit]
-Wants=remna-address.service
-After=remna-address.service
-UNIT
-    install -m 600 "$http_conf" "$http_backup"
-    install -m 600 "$stream_conf" "$stream_backup"
-    install -m 600 "$STATE_DIR/settings.conf" "$settings_backup"
-    install -m 600 "$STATE_DIR/panel-summary.md" "$summary_backup"
+    render_all "$WORK_DIR"
+    stage_publications
+    if (( ! WS )); then check_free_inbounds; fi
 
     trap 'rollback_second_ip "$?"' EXIT
     configure_routing
     PHASE=second-ip
-    check_domain_dns "$WS_DOMAIN" "$new_ip"
-    check_domain_dns "$TCP_DOMAIN" "$new_ip"
+    if ((WS)); then check_dns; fi
 
     if [[ -z $existing_iface && -z $(address_info "$new_ip") ]]; then
         ip address replace "$new_ip/$new_prefix" dev "$IFACE"
         address_added=1
     fi
     [[ $(address_info "$new_ip") == "$CLIENT_IFACE $new_prefix" ]] || die 'не удалось подтвердить новый IP B и его префикс'
-    install -d -m 755 /etc/systemd/system/nginx.service.d /etc/systemd/system/docker.service.d
     unit_installed=1
-    install -m 644 "$WORK_DIR/second-ip.address-new.service" "$address_unit"
     deps_installed=1
-    install -m 644 "$WORK_DIR/second-ip.dependency-new.conf" "$nginx_dropin"
-    install -m 644 "$WORK_DIR/second-ip.dependency-new.conf" "$docker_dropin"
-    systemctl daemon-reload
     service_started=1
-    systemctl enable --now remna-address.service
+    install_address_service
 
-    configs_installed=1
-    install -m 644 "$WORK_DIR/second-ip.http.new" "$http_conf"
-    install -m 644 "$WORK_DIR/second-ip.stream.new" "$stream_conf"
-    nginx -t
-    systemctl reload nginx
-    verify_install
-    check_ws_upgrade
-
-    mv -f "$WORK_DIR/second-ip.settings.new" "$STATE_DIR/settings.conf"
-    settings_committed=1
-    mv -f "$WORK_DIR/second-ip.summary.new" "$STATE_DIR/panel-summary.md"
-    summary_committed=1
+    if ((WS)); then
+        configs_installed=1
+        install -m 644 "$WORK_DIR/http.conf" "$http_conf"
+        install -m 644 "$WORK_DIR/stream.conf" "$stream_conf"
+        nginx -t
+        systemctl reload nginx
+        verify_install
+        check_ws_upgrade
+    else
+        publish_ports
+    fi
+    commit_publications
     commit_routing
     trap - EXIT
-    log 'Нода переведена на два IPv4: IP B обслуживает клиентские 80/443, IP A остаётся для API и выхода.'
+    log 'Нода переведена на два IPv4: клиентский IP B, IP A остаётся для API и выхода.'
     cat "$STATE_DIR/panel-summary.md"
 )
 
@@ -3246,6 +3578,7 @@ install_node() {
     if [[ $MODE == check ]]; then check_node; return; fi
     if [[ $MODE == check-tcp ]]; then check_tcp; return; fi
     if [[ $ONLY == logs || $ONLY == profile ]]; then upgrade_node; return; fi
+    if [[ $ONLY == ports ]]; then PHASE=ports; change_ports; return; fi
     if [[ $ONLY == second-ip ]]; then PHASE=second-ip; upgrade_second_ip; return; fi
     if [[ $ONLY == routing ]]; then
         configure_routing
@@ -3258,7 +3591,7 @@ install_node() {
         configure_resolver
         return
     fi
-    if [[ $MODE == install || $ONLY == warp || $ONLY == psiphon ]] && [[ -s $STATE_DIR/panel-summary.md ]]; then
+    if [[ $WS == 1 && ( $MODE == install || $ONLY == warp || $ONLY == psiphon ) && -s $STATE_DIR/panel-summary.md ]]; then
         if [[ ! -f $NODE_DIR/xray-local/$LOCAL_OUTBOUNDS ]] || ! grep -Fq "\"tag\": \"$WS_TAG\"" "$STATE_DIR/xray-profile.json"; then
             die 'Сначала выполните --only profile и назначьте общий профиль в панели. Порт и внешний путь WS сохранятся.'
         fi
@@ -3269,9 +3602,12 @@ install_node() {
         PHASE=preflight
         prepare_limits
         render_all "$WORK_DIR"
-        protect_config /etc/nginx/conf.d/remna-node.conf "$WORK_DIR/http.conf"
-        protect_config /etc/nginx/stream-conf.d/remna-node.conf "$WORK_DIR/stream.conf"
-        protect_config "/var/www/$NAME/index.html" "$WORK_DIR/index.html"
+        if ((WS)); then
+            protect_config /etc/nginx/conf.d/remna-node.conf "$WORK_DIR/http.conf"
+            protect_config /etc/nginx/stream-conf.d/remna-node.conf "$WORK_DIR/stream.conf"
+            protect_config "/var/www/$NAME/index.html" "$WORK_DIR/index.html"
+            protect_config /etc/letsencrypt/renewal-hooks/deploy/remna-nginx "$WORK_DIR/renew-nginx"
+        fi
         if [[ $NETWORK_MODE == dual ]]; then
             cat > "$WORK_DIR/address-dependency-old.conf" <<'UNIT'
 [Unit]
@@ -3279,10 +3615,9 @@ Requires=remna-address.service
 After=remna-address.service
 UNIT
             protect_config /etc/systemd/system/remna-address.service "$WORK_DIR/remna-address.service"
-            protect_config /etc/systemd/system/nginx.service.d/remna-address.conf "$WORK_DIR/address-dependency.conf" "$WORK_DIR/address-dependency-old.conf"
+            if ((WS)); then protect_config /etc/systemd/system/nginx.service.d/remna-address.conf "$WORK_DIR/address-dependency.conf" "$WORK_DIR/address-dependency-old.conf"; fi
             protect_config /etc/systemd/system/docker.service.d/remna-address.conf "$WORK_DIR/address-dependency.conf" "$WORK_DIR/address-dependency-old.conf"
         fi
-        protect_config /etc/letsencrypt/renewal-hooks/deploy/remna-nginx "$WORK_DIR/renew-nginx"
         if ! command -v python3 >/dev/null || ! command -v dig >/dev/null; then ensure_packages bind9-dnsutils python3; fi
         if [[ $CLIENT_IFACE != "$IFACE" && ( ! -x /usr/bin/curl || ! -s /etc/ssl/certs/ca-certificates.crt ) ]]; then
             ensure_packages curl ca-certificates
@@ -3291,7 +3626,7 @@ UNIT
         commit_routing
         PHASE=dns
         configure_resolver
-        check_dns
+        if ((WS)); then check_dns; fi
         PHASE=preflight
         prepare_secret
         settings > "$WORK_DIR/settings.conf"
@@ -3308,10 +3643,18 @@ main() {
     case $MODE in
         help) return ;;
         profile)
-            if [[ -z $WS_PORT$TCP_PORT && -r $STATE_DIR/settings.conf && -f $STATE_DIR/settings.conf && ! -L $STATE_DIR/settings.conf ]]; then
+            if [[ -r $STATE_DIR/settings.conf && -f $STATE_DIR/settings.conf && ! -L $STATE_DIR/settings.conf ]]; then
+                local requested_ws=$WS_PORT requested_tcp=$TCP_PORT
+                WS_PORT='' TCP_PORT=''
                 load_settings "$STATE_DIR/settings.conf"
+                ((WS)) || die 'в режиме --no-ws нет базового профиля WS/TCP. Используйте свой профиль панели.'
                 load_components
                 validate_settings
+                if [[ -n $requested_ws$requested_tcp ]]; then
+                    WS_PORT=${requested_ws:-${PORT_DEFAULTS[WS_PORT]}}
+                    TCP_PORT=${requested_tcp:-${PORT_DEFAULTS[TCP_PORT]}}
+                    validate_ports WS_PORT TCP_PORT
+                fi
             else
                 WS_PORT=${WS_PORT:-${PORT_DEFAULTS[WS_PORT]}}
                 TCP_PORT=${TCP_PORT:-${PORT_DEFAULTS[TCP_PORT]}}
