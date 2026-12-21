@@ -9,14 +9,19 @@
 
 ## Быстрый старт
 
-**remna-install** разворачивает RemnaNode в Docker на чистом VPS. Нужны работающая [панель Remnawave](https://docs.rw/overview/quick-start) и `SECRET_KEY` ноды. Запускайте от `root` **на сервере ноды**, не на сервере панели.
+**Запустите мастер от `root` на VPS ноды** (Debian 12/13 или Ubuntu 22.04+, `amd64`), не на сервере панели:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/nellex/remna-install/main/install.sh \
-  -o ~/remna-install.sh && bash ~/remna-install.sh
+bash <(curl -fsSL https://raw.githubusercontent.com/nellex/remna-install/main/install.sh)
 ```
 
-Перед запуском можно [изучить скрипт](install.sh) или [собрать конфиги без установки](#предпросмотр).
+**Только справка и ASCII-шапка** — в том числе на macOS, без `root`, установки и создания каталогов:
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/nellex/remna-install/main/install.sh) --help
+```
+
+Обе команды работают в Bash и Zsh, не сохраняют скрипт в домашней папке и получают текущую версию из `main`. Для установки нужны [панель Remnawave](https://docs.rw/overview/quick-start) и `SECRET_KEY` ноды. Перед запуском можно [изучить скрипт](install.sh) или [собрать конфиги без установки](#предпросмотр).
 
 **Нужен ли nginx?** Это первый вопрос мастера. Повторный запуск не меняет выбранный режим.
 
@@ -32,23 +37,24 @@ curl -fsSL https://raw.githubusercontent.com/nellex/remna-install/main/install.s
 
 ### Без nginx и WS
 
-Если уже скачали файл, вместо запуска мастера без параметров можно сразу выбрать свой профиль, оптимизацию сети, WARP и Psiphon:
+Чтобы сразу выбрать свой профиль, оптимизацию сети, WARP и Psiphon, запустите **вместо** первой команды:
 
 ```bash
-bash ~/remna-install.sh --no-ws --optimize --warp --psiphon
+bash <(curl -fsSL https://raw.githubusercontent.com/nellex/remna-install/main/install.sh) --no-ws --optimize --warp --psiphon
 ```
 
 `--warp` означает согласие с [условиями Cloudflare](https://www.cloudflare.com/application/terms/). На вопрос о портах введите, например, `443/tcp,8443/udp`. Нажмите <kbd>Enter</kbd> (`none`), чтобы опубликовать **только API** и [добавить входы позже](#изменение-портов). Слушатели и TLS задаёт ваш профиль Xray.
 
 ### Предпросмотр
 
-`--render` создаёт конфиги и `panel-summary.md` в **новой** папке. Не нужны `root`, сеть или ключ ноды. Для каждого запуска выберите свободное имя каталога. Сервисы не изменятся.
+`--render` нужен, только если хотите получить файлы конфигурации и `panel-summary.md` **в новой папке**. Для просмотра справки достаточно `--help`. Примеры ниже не требуют `root` или ключа ноды и не меняют службы. Выберите свободное имя каталога.
 
 <details>
 <summary><strong>Один IPv4 · свои TCP/UDP-порты</strong></summary>
 
 ```bash
-bash ~/remna-install.sh --render ./node-direct --no-ws \
+bash <(curl -fsSL https://raw.githubusercontent.com/nellex/remna-install/main/install.sh) \
+  --render ./node-direct --no-ws \
   --name node01 --ip-mode single --mgmt-ip 192.0.2.10 \
   --inbound-ports 443/tcp,8443/udp --optimize
 ```
@@ -61,7 +67,8 @@ bash ~/remna-install.sh --render ./node-direct --no-ws \
 <summary><strong>Два IPv4 · nginx, WS и TCP/TLS</strong></summary>
 
 ```bash
-bash ~/remna-install.sh --render ./node-preview --ws \
+bash <(curl -fsSL https://raw.githubusercontent.com/nellex/remna-install/main/install.sh) \
+  --render ./node-preview --ws \
   --name node02 --ip-mode dual --mgmt-ip 192.0.2.10 \
   --client-ip 192.0.2.20 --client-prefix 32 --interface eth0 \
   --node-port 2112 --http-port 18080 --ws-port 27020 --tcp-port 27021 \
@@ -129,7 +136,7 @@ bash ~/remna-install.sh --render ./node-preview --ws \
 После применения профиля запустите диагностику на той же VPS:
 
 ```bash
-bash ~/remna-install.sh --check
+bash <(curl -fsSL https://raw.githubusercontent.com/nellex/remna-install/main/install.sh) --check
 ```
 
 Проверяются маршруты, DNS, API, службы, порты, активные выходы, ядро и очереди. С nginx дополнительно проверяются домены, TLS и WS Upgrade. Ответ `101` не проверяет UUID. Без nginx проверяются публикации Docker и слушатели, а не протокол вашего профиля.
@@ -143,21 +150,36 @@ bash ~/remna-install.sh --check
 
 После установки терминал покажет сводку сети, портов, компонентов и служб. «Ждёт Xray» означает, что настройки сохранены, но процесс ещё не запущен. Полный отчёт в Markdown доступен через `--summary`. Храните его на ноде: в нём есть адреса и внешний путь WS.
 
-Для монохромного вывода используйте `NO_COLOR=1 bash ~/remna-install.sh --check`. При перенаправлении в файл или запуске с `--non-interactive` скрипт сам отключает оформление. Чтобы посмотреть шапку и справку без установки, запустите `bash ~/remna-install.sh --help`.
+Для монохромного вывода добавьте `NO_COLOR=1` перед `bash`. При перенаправлении в файл или запуске с `--non-interactive` скрипт сам отключает оформление.
+
+<details>
+<summary><strong>Как пользоваться одной версией без повторного скачивания?</strong></summary>
+
+При необходимости сохраните [скрипт](install.sh) один раз. Для фиксированной версии замените `main` в ссылке на SHA коммита.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/nellex/remna-install/main/install.sh -o ~/remna-install.sh
+```
+
+После успешной загрузки можно выполнять, например, `bash ~/remna-install.sh --check`. Сам `--render` с локальной копией работает без сети.
+
+</details>
 
 ### Изменение портов
 
 **Только `--no-ws`.** Изменение списка пересоздаёт контейнер и прерывает подключения. Указывайте весь список, не только новые порты:
 
 ```bash
-bash ~/remna-install.sh --only ports --inbound-ports 443/tcp,8443/udp
+bash <(curl -fsSL https://raw.githubusercontent.com/nellex/remna-install/main/install.sh) \
+  --only ports --inbound-ports 443/tcp,8443/udp
 ```
 
 <details>
 <summary><strong>Удалить все клиентские публикации и оставить только API</strong></summary>
 
 ```bash
-bash ~/remna-install.sh --only ports --inbound-ports none
+bash <(curl -fsSL https://raw.githubusercontent.com/nellex/remna-install/main/install.sh) \
+  --only ports --inbound-ports none
 ```
 
 </details>
@@ -169,7 +191,8 @@ bash ~/remna-install.sh --only ports --inbound-ports none
 3. Укажите адрес и префикс провайдера. `--client-prefix` можно опустить, если адрес уже назначен интерфейсу.
 
 ```bash
-bash ~/remna-install.sh --only second-ip --client-ip 192.0.2.20 --client-prefix 24
+bash <(curl -fsSL https://raw.githubusercontent.com/nellex/remna-install/main/install.sh) \
+  --only second-ip --client-ip 192.0.2.20 --client-prefix 24
 ```
 
 При переносе nginx RemnaNode не пересоздаётся. Перенос опубликованных портов `--no-ws` пересоздаёт контейнер. После успеха проверьте `--check`: старый адрес больше не принимает клиентов. При откате верните A-записи на прежний IP, если успели изменить DNS.
@@ -184,7 +207,7 @@ bash ~/remna-install.sh --only second-ip --client-ip 192.0.2.20 --client-prefix 
 На ноде, где уже настроен `dual` с двумя картами:
 
 ```bash
-bash ~/remna-install.sh --only routing
+bash <(curl -fsSL https://raw.githubusercontent.com/nellex/remna-install/main/install.sh) --only routing
 ```
 
 <details>
@@ -205,7 +228,7 @@ bash ~/remna-install.sh --only routing
 Пример для уже установленной ноды:
 
 ```bash
-bash ~/remna-install.sh --only optimize
+bash <(curl -fsSL https://raw.githubusercontent.com/nellex/remna-install/main/install.sh) --only optimize
 ```
 
 | Этап после `--only` | Что изменится |
@@ -280,7 +303,7 @@ bash ~/remna-install.sh --only optimize
 <details>
 <summary><strong>Xray не может открыть /var/log/remnanode/access.log</strong></summary>
 
-На старой ноде без каталога логов выполните `bash ~/remna-install.sh --only logs` и примените профиль заново. Журналы хоста находятся в `/opt/remnanode/logs`. Выключайте access-лог после диагностики: в нём остаётся история подключений.
+На старой ноде без каталога логов добавьте `--only logs` к [команде запуска](#быстрый-старт) и примените профиль заново. Журналы хоста находятся в `/opt/remnanode/logs`. Выключайте access-лог после диагностики: в нём остаётся история подключений.
 
 </details>
 

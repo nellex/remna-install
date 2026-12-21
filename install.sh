@@ -7,13 +7,17 @@ umask 077
 readonly STATE_DIR=/opt/remna-install
 readonly NODE_DIR=/opt/remnanode
 declare -a PORT_KEYS=(NODE_PORT HTTP_PORT WS_PORT TCP_PORT) SETTING_KEYS=() INBOUNDS=()
-readonly -A PORT_DEFAULTS=([NODE_PORT]=2112 [HTTP_PORT]=18080 [WS_PORT]=27020 [TCP_PORT]=27021)
-readonly -A PORT_LABELS=(
-    [NODE_PORT]='Порт API RemnaNode для подключения панели (IP A)'
-    [HTTP_PORT]='Порт HTTP nginx (localhost)'
-    [WS_PORT]='Порт WebSocket Xray (localhost)'
-    [TCP_PORT]='Порт TCP Xray (localhost)'
-)
+# macOS ships Bash 3.2. Defer rejection until main so a streamed --help
+# consumes the whole download instead of closing curl's pipe early.
+if ((BASH_VERSINFO[0] >= 4)); then
+    readonly -A PORT_DEFAULTS=([NODE_PORT]=2112 [HTTP_PORT]=18080 [WS_PORT]=27020 [TCP_PORT]=27021)
+    readonly -A PORT_LABELS=(
+        [NODE_PORT]='Порт API RemnaNode для подключения панели (IP A)'
+        [HTTP_PORT]='Порт HTTP nginx (localhost)'
+        [WS_PORT]='Порт WebSocket Xray (localhost)'
+        [TCP_PORT]='Порт TCP Xray (localhost)'
+    )
+fi
 readonly WS_UPSTREAM=/ws WS_TAG=SHARED-WS TCP_TAG=SHARED-TCP
 readonly LOCAL_CONFIG=/etc/remna-xray LOCAL_OUTBOUNDS=90-outbounds-tail.json
 readonly DNS_PRIMARY=8.8.8.8 DNS_SECONDARY=1.1.1.1
@@ -42,7 +46,7 @@ init_ui() {
     [[ -t 1 && ${TERM:-dumb} != dumb && $NON_INTERACTIVE == 0 ]] || return 0
     case $MODE in install|only|check|check-tcp|help) ;; *) return 0 ;; esac
     UI_TTY=1
-    [[ ! -v NO_COLOR ]] || return 0
+    [[ -z ${NO_COLOR+x} ]] || return 0
     UI_RESET=$'\e[0m' UI_BOLD=$'\e[1m' UI_RED=$'\e[1;31m'
     local background=${COLORFGBG:-} mint='87;230;193' amber='255;162;97' cyan=79 orange=215
     if [[ ${background##*;} == 15 || ${background##*;} == 7 ]]; then
@@ -339,21 +343,21 @@ load_settings() {
     [[ -f $1 && ! -L $1 ]] || die 'нужен обычный файл settings.conf'
     while IFS='=' read -r key value || [[ -n $key ]]; do
         [[ $key =~ ^[A-Z_]+$ && -n $value ]] || die 'повреждён settings.conf: ожидалось КЛЮЧ=значение'
-        [[ ! -v saved[$key] ]] || die "повтор $key в settings.conf"
+        [[ -z ${saved[$key]+x} ]] || die "повтор $key в settings.conf"
         saved[$key]=$value
     done < "$1"
-    if [[ ! -v saved[WS] ]]; then
+    if [[ -z ${saved[WS]+x} ]]; then
         saved[WS]=1
         # Legacy installs used dual, one NIC and only stored NODE_PORT.
         saved[NETWORK_MODE]=${saved[NETWORK_MODE]:-dual}
         saved[CLIENT_IFACE]=${saved[CLIENT_IFACE]:-${saved[IFACE]:-}}
-        if [[ ! -v saved[HTTP_PORT] && ! -v saved[WS_PORT] && ! -v saved[TCP_PORT] ]]; then
+        if [[ -z ${saved[HTTP_PORT]+x}${saved[WS_PORT]+x}${saved[TCP_PORT]+x} ]]; then
             for key in HTTP_PORT WS_PORT TCP_PORT; do saved[$key]=${PORT_DEFAULTS[$key]}; done
         fi
     fi
     set_layout "${saved[WS]}"
     for key in "${SETTING_KEYS[@]}"; do
-        [[ -v saved[$key] ]] || die "нет $key в settings.conf; восстановите параметры ноды"
+        [[ -n ${saved[$key]+x} ]] || die "нет $key в settings.conf; восстановите параметры ноды"
         if [[ -z ${!key} ]]; then
             printf -v "$key" '%s' "${saved[$key]}"
         elif [[ $key != EMAIL && ${!key} != "${saved[$key]}" ]]; then
@@ -497,7 +501,7 @@ parse_inbounds() {
     for binding in "${INBOUNDS[@]}"; do
         [[ $binding =~ ^([1-9][0-9]{0,4})/(tcp|udp)$ ]] || return 1
         port=${BASH_REMATCH[1]}
-        ((port <= 65535)) && [[ $port != "$NODE_PORT" && ! -v seen[$binding] ]] || return 1
+        ((port <= 65535)) && [[ $port != "$NODE_PORT" && -z ${seen[$binding]+x} ]] || return 1
         [[ $port != 1080 || ( $PSIPHON != 1 && -z $SOCKS_GATEWAY ) ]] || return 1
         seen[$binding]=1
     done
@@ -2359,6 +2363,7 @@ require_platform() {
 }
 
 open_session() {
+    [[ $OSTYPE == linux* ]] || die 'запускайте установку и диагностику на VPS с Debian 12/13 или Ubuntu 22.04+ amd64. Для просмотра используйте --help.'
     [[ $EUID -eq 0 ]] || die 'запустите от root'
     require_platform
     if ! command -v ip >/dev/null || ! command -v ss >/dev/null; then die 'нужен пакет iproute2'; fi
@@ -3872,6 +3877,10 @@ UNIT
 }
 
 main() {
+    if ((BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4))) &&
+        [[ ${1:-} != --help && ${1:-} != -h ]]; then
+        die 'в этой версии Bash доступна только справка (--help). Запускайте установку на VPS с Debian 12/13 или Ubuntu 22.04+ amd64 (Bash 4.4+).'
+    fi
     parse_args "$@"
     init_ui
     case $MODE in
