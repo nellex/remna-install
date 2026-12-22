@@ -120,14 +120,16 @@ For example, for `ws.example.com` and `tcp.example.com`:
 - `single` — point both records at **A** (`192.0.2.10`);
 - `dual` — point both records at **B** (`192.0.2.20`).
 
-**In both modes** the installer tests and configures the VPS resolvers: `8.8.8.8` → `1.1.1.1`. This does not change client or Xray profile DNS.
+**In both modes** the installer tests the VPS resolvers. The preferred order is `8.8.8.8` → `1.1.1.1`. This does not change client or Xray profile DNS.
 
 <details>
 <summary><strong>Fallback DNS and rollback</strong></summary>
 
-If one resolver is unavailable, the wizard warns you. If neither responds, it leaves the settings untouched. If system resolution fails after a change, the script restores the previous configuration.
+With `systemd-resolved` the script uses the `~.` route. The service may keep using the secondary server after a failure. A regular `/etc/resolv.conf` is backed up to `/opt/remna-install/resolv.conf.original`.
 
-With `systemd-resolved` the script uses the `90-remna-install.conf` drop-in and the `~.` route. The service may keep using the secondary server after a failure. For a regular `/etc/resolv.conf`, the backup is `/opt/remna-install/resolv.conf.original`. Check any third-party DNS manager before installation.
+The script never replaces a generated `/etc/resolv.conf`. For standard NetworkManager, `resolvconf` and `openresolv` setups it sets the order through the manager. `dhcpcd` reads `/etc/resolv.conf.head` at the next lease renewal without reconnecting SSH.
+
+If the manager cannot be configured safely, the script keeps working DNS and warns about a different order. If neither public server responds, it leaves the settings untouched. Failed system lookups stop installation and roll back DNS changes. `--check` is read-only.
 
 </details>
 
@@ -162,6 +164,64 @@ curl -fsSL https://raw.githubusercontent.com/nellex/remna-install/main/install.s
 ```
 
 After a successful download, run commands such as `bash ~/remna-install.sh --check`. With a local copy, `--render` works offline.
+
+</details>
+
+### Updating RemnaNode
+
+On a node already managed by this installer:
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/nellex/remna-install/main/install.sh) --only update
+```
+
+The default target is `remnawave/node:latest` on Docker Hub. Append `--node-version 3.4.6` for an exact release. To deploy one build across multiple nodes, replace the tag with `sha256:` followed by the full 64-character image digest. Check panel compatibility: choosing an older tag is a downgrade. An identical digest does not recreate the container.
+
+**Changing images interrupts connections.** The installer prompts for confirmation unless you pass `--non-interactive`. It checks the managed Compose file and pulls the image by digest before switching. Only RemnaNode is replaced, not the panel, nginx or Psiphon. Xray ships with the image. Subsequent runs keep the selected digest.
+
+After recreation the installer verifies the image, API, port bindings, mounts and local configuration. If Xray was running, it waits for it to return and checks the inbounds and configured local outbounds. On failure, it restores Compose and starts the previous image. If the node is waiting for its first profile, run `--check` after assigning one.
+
+<details>
+<summary><strong>Restore the previous image after a successful switch</strong></summary>
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/nellex/remna-install/main/install.sh) --only rollback
+```
+
+`/opt/remna-install/node.images` holds the last two digests. Rolling back swaps them without reverting ports or keys. If you remove the old image from Docker, it must still be available in the registry.
+
+</details>
+
+### Per-IP bandwidth limits
+
+Shaping is off by default. Run `--only shaper` for the wizard or supply the limit flags at install time. **One external IPv4 gets one limit per node, not per UUID.** Clients behind one NAT or CDN address share it. Download and upload have separate budgets; each covers all connections and client ports combined.
+
+**Static:** up to 100 Mbit/s download and 30 Mbit/s upload.
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/nellex/remna-install/main/install.sh) --only shaper --limit 100/30
+```
+
+**Dynamic:** after more than 500 MiB in a 60-second window, limit that direction to 10 Mbit/s for 120 seconds. A new window starts afterwards. The other direction is unaffected.
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/nellex/remna-install/main/install.sh) \
+  --only shaper --limit 100/30 --quota 500/60 --penalty 10/120
+```
+
+| With `--only shaper` | Action |
+| :--- | :--- |
+| `--limit status` | Show the saved policy and verify the service and both `tc` filters. |
+| `--limit off` | Remove the limits and disable startup. Do this before changing IPs or ports, then reapply the limits. |
+
+<details>
+<summary><strong>How does shaping work and what survives a reboot?</strong></summary>
+
+- With nginx, the limit covers all `443/tcp` traffic on the client IPv4, including the website. Without nginx it covers only the TCP/UDP bindings in `--inbound-ports`. Publish client ports first on API-only nodes.
+- On the client IPv4 Ethernet interface, `remna-shaper` loads two `clsact` eBPF filters at priority `47831`. The kernel must support `cls_bpf`. Enabling the feature installs `clang`, `libbpf-dev` and `linux-libc-dev` if needed. It never replaces the root queue or enables unprivileged BPF.
+- With active `fq`, downloads are paced using EDT. Without `fq`, and always on upload, excess packets are dropped. Application throughput depends on overhead, batching and losses.
+- Use integers: speeds in Mbit/s (1–100000), volume in MiB (1–1000000), time in seconds (1–86400). The reduced rate must be below both base rates. Quotas include packet headers. Windows start with the first packet and do not slide.
+- `/opt/remna-install/shaper` holds the persistent policy. The kernel tracks the last 65536 IPs per direction in memory. Eviction, reboot or changing the policy resets counters.
 
 </details>
 
@@ -233,10 +293,12 @@ bash <(curl -fsSL https://raw.githubusercontent.com/nellex/remna-install/main/in
 
 | Step after `--only` | What changes |
 | :--- | :--- |
+| `update` / `rollback` | [Change the RemnaNode image or restore the previous one](#updating-remnanode). |
+| `shaper` | [Limit bandwidth per client IPv4](#per-ip-bandwidth-limits). |
 | `optimize` | BBR and `fq` where supported, buffers, limits and logs. |
 | `warp` | WireGuard in Xray via [wgcf](https://github.com/ViRb3/wgcf). |
 | `psiphon` | [Private SOCKS5](https://github.com/Chara-Freedom/vps-psiphon) on the Docker gateway. Requires `/dev/net/tun`. |
-| `dns` | Test and persist system resolvers. |
+| `dns` | Check and configure [node DNS](#dns) through a supported manager. |
 | `xanmod` | Install the XanMod LTS kernel from a temporary APT source. |
 
 <details>

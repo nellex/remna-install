@@ -24,7 +24,10 @@ readonly DNS_PRIMARY=8.8.8.8 DNS_SECONDARY=1.1.1.1
 readonly INBOUND_RULE='Порты профиля: через запятую, например 443/tcp,8443/udp, или none. Нужны уникальные пары порт/протокол (1–65535), без порта API и без 1080 при Psiphon.'
 readonly NAME_RULE='Имя ноды: от 1 до 31 символа. Начните со строчной латинской буквы, далее допустимы a-z, 0-9 и дефис.'
 readonly PORT_RULE='укажите отдельный свободный TCP-порт 1024–65535 без ведущих нулей. Для Psiphon оставьте 1080 свободным.'
-readonly NODE_IMAGE=remnawave/node@sha256:3d5fde656a36920f53c5c080f2dc821df8318f453803b07c4e5242752a549d69
+NODE_IMAGE=remnawave/node@sha256:3d5fde656a36920f53c5c080f2dc821df8318f453803b07c4e5242752a549d69
+NODE_VERSION='' PREVIOUS_IMAGE=''
+LIMIT='' QUOTA='' PENALTY=''
+readonly SHAPER_DIR=$STATE_DIR/shaper SHAPER_UNIT=/etc/systemd/system/remna-shaper.service
 readonly COMPOSE_BINARY_URL=https://github.com/docker/compose/releases/download/v2.40.3/docker-compose-linux-x86_64
 readonly COMPOSE_BINARY_SHA256=dba9d98e1ba5bfe11d88c99b9bd32fc4a0624a30fafe68eea34d61a3e42fd372
 NETWORK_MODE='' NAME='' MGMT_IP='' CLIENT_IP='' CLIENT_PREFIX='' IFACE='' CLIENT_IFACE='' WS_DOMAIN='' TCP_DOMAIN='' WS_PATH='' EMAIL=''
@@ -175,17 +178,27 @@ SECRET_KEY и ссылка VLESS видны при вводе. Не включа
   --psiphon              приватный SOCKS5, без HTTP и объёмных тестов скорости
   --psiphon-gateway IP   только --render: внутренний IPv4 шлюза сети RemnaNode
   --optimize             BBR, буферы, очереди, лимиты и ротация журналов
+  --limit DL/UL          Мбит/с на внешний IPv4 клиента, например 100/30. По умолчанию выключено.
+                         Суммарно по клиентским портам, раздельно по направлениям.
+  --quota MiB/SEC        с --limit: квота за окно в секундах, например 500/60
+  --penalty Mbps/SEC     с --quota: сниженная скорость и длительность, например 10/120
+                         Целые: скорость 1–100000, МиБ 1–1000000, секунды 1–86400.
+  --node-version REF     с --only update: тег X.Y.Z или sha256:… образа remnawave/node вместо latest
   --zram                 дополнительно к оптимизации: ZRAM на небольших VPS
   --xanmod               XanMod LTS последним, без постоянного репозитория APT;
                          только для выпусков ОС, которые публикует XanMod
   --no-warp, --no-psiphon, --no-optimize, --no-zram, --no-xanmod
                          пропустить этап, уже установленные компоненты не удалять
   --only ЭТАП            на установленной ноде: profile, logs, warp, psiphon, optimize, xanmod,
-                         ports, second-ip, routing, dns
+                         ports, second-ip, routing, dns, shaper, update, rollback
+                         shaper: мастер или --limit DL/UL [--quota MiB/SEC --penalty Mbps/SEC];
+                         --limit status — проверить, --limit off — снять ограничение
+                         update: обновить только RemnaNode, rollback: вернуть прошлый образ;
+                         смена образа прерывает подключения. Без вопросов: --non-interactive
                          ports: заменить публикации --no-ws через --inbound-ports LIST;
                          изменение портов пересоздаёт контейнер и прерывает соединения
                          routing: настроить маршруты двух карт для сохранённых IP A и B
-                         dns: проверить и закрепить DNS 8.8.8.8, затем 1.1.1.1
+                         dns: проверить системный DNS, при поддержке закрепить 8.8.8.8 и 1.1.1.1
                          profile: переход на общий профиль + логи. Пересоздаёт ноду,
                          меняет проксирование WS; затем назначьте профиль в панели
                          logs: подключить /var/log/remnanode с ротацией журналов;
@@ -208,7 +221,8 @@ SECRET_KEY и ссылка VLESS видны при вводе. Не включа
 Только новый Debian 12/13 или Ubuntu 22.04+ amd64 или повторный запуск этой установки.
 В single один IPv4 обслуживает API, клиентские порты и выход DIRECT.
 Существующая нода не перезаписывается. В режиме --no-ws чужой nginx не изменяется.
-При установке меняется DNS (8.8.8.8, резерв 1.1.1.1). SSH и правила доступа не меняются.
+DNS: 8.8.8.8, резерв 1.1.1.1. Если менеджер DNS не поддерживается, проверяется текущий DNS.
+SSH и правила доступа не меняются.
 Без nginx на двух картах добавляется маркировка ответов Docker для маршрута через IP B.
 Маршрутизация двух карт: основной шлюз остаётся у A, шлюз B переносится в отдельную таблицу.
 HELP
@@ -234,6 +248,12 @@ parse_args() {
                 [[ -z ${!option} ]] || die "повторный параметр $1"
                 printf -v "$option" '%s' "$enabled"
                 shift; continue ;;
+            --limit|--quota|--penalty|--node-version)
+                (($# >= 2)) && [[ -n $2 && $2 != --* ]] || die "$1 требует значение"
+                option=${1#--}; option=${option/-/_}; option=${option^^}
+                [[ -z ${!option} ]] || die "повторный параметр $1"
+                printf -v "$option" '%s' "$2"
+                shift 2; continue ;;
             --name|--ip-mode|--mgmt-ip|--client-ip|--client-prefix|--interface|--client-gateway|--ws-domain|--tcp-domain|--ws-path|--node-port|--http-port|--ws-port|--tcp-port|--inbound-ports|--email|--secret-file|--render|--only|--warp-profile|--psiphon-gateway)
                 (($# >= 2)) && [[ -n $2 && $2 != --* ]] || die "$1 требует значение" ;;
             *) die "неизвестный параметр $1" ;;
@@ -259,6 +279,13 @@ parse_args() {
         esac
         shift 2
     done
+    if [[ -n $NODE_VERSION ]]; then
+        [[ $ONLY == update && $NODE_VERSION =~ ^([0-9]+\.[0-9]+\.[0-9]+|sha256:[0-9a-f]{64})$ ]] || die '--node-version: нужен тег X.Y.Z или digest sha256 с --only update'
+    fi
+    if [[ -n $LIMIT$QUOTA$PENALTY ]]; then
+        [[ $MODE == install || $MODE == render || $ONLY == shaper ]] || die 'параметры шейпера доступны при установке, --render или --only shaper'
+        valid_shaper || die "$SHAPER_RULE"
+    fi
     if [[ -n $ROUTING$CLIENT_GATEWAY ]]; then
         [[ $MODE == install || $ONLY == routing || $ONLY == second-ip ]] || die 'маршрутизация доступна при установке и с --only routing или second-ip'
         [[ -z $CLIENT_GATEWAY ]] || valid_node_ip "$CLIENT_GATEWAY" || die 'некорректный --client-gateway'
@@ -288,8 +315,8 @@ parse_args() {
             case $ONLY in
                 warp) WARP=1 ;; psiphon) PSIPHON=1 ;; optimize) OPTIMIZE=1 ;; xanmod) XANMOD=1 ;;
                 routing) ROUTING=1 ;;
-                logs|profile|ports|second-ip|dns) ;;
-                *) die '--only: profile, logs, ports, warp, psiphon, optimize, xanmod, second-ip, routing или dns' ;;
+                logs|profile|ports|second-ip|dns|shaper|update|rollback) ;;
+                *) die '--only: profile, logs, ports, warp, psiphon, optimize, xanmod, second-ip, routing, dns, shaper, update или rollback' ;;
             esac
             if [[ $ONLY == second-ip && -z $CLIENT_IP ]]; then die '--only second-ip требует --client-ip IP B'; fi
         fi
@@ -452,6 +479,11 @@ select_components() {
     fi
     choose PSIPHON 'Установить Psiphon (SOCKS5, нужен /dev/net/tun)?' да
     choose OPTIMIZE 'Оптимизировать сеть, лимиты и журналы?' да
+    if [[ $MODE == install && -z $LIMIT && ! -e $SHAPER_DIR ]] && ((WS || ${#INBOUNDS[@]})); then
+        local enabled=''
+        choose enabled 'Ограничить скорость на внешний IPv4 клиента? За NAT лимит общий' нет
+        if ((enabled)); then prompt_shaper; fi
+    fi
     if ((OPTIMIZE)) && awk '/^MemTotal:/ {exit ($2 > 2097152)}' /proc/meminfo; then
         choose ZRAM 'Включить сжатый swap ZRAM, если нет другого swap?' нет
     fi
@@ -459,6 +491,41 @@ select_components() {
     if [[ $OPTIMIZE == 1 && $TUNED == 0 && -s $STATE_DIR/panel-summary.md ]]; then
         warn 'Применение новых лимитов пересоздаст контейнер RemnaNode и прервёт активные соединения.'
     fi
+}
+
+readonly SHAPER_RULE='Нужен --limit DL/UL в Мбит/с (1–100000). Для динамики укажите вместе --quota МиБ/секунды и --penalty Мбит/с/секунды ниже обеих скоростей. МиБ: 1–1000000, секунды: 1–86400.'
+
+valid_shaper() {
+    if [[ $ONLY == shaper && ( $LIMIT == off || $LIMIT == status ) ]]; then
+        [[ -z $QUOTA$PENALTY ]]; return
+    fi
+    local pair='^[1-9][0-9]{0,6}/[1-9][0-9]{0,5}$'
+    [[ $LIMIT =~ $pair ]] && (( ${LIMIT%/*} <= 100000 && ${LIMIT#*/} <= 100000 )) || return 1
+    [[ -n $QUOTA$PENALTY ]] || return 0
+    [[ $QUOTA =~ $pair && $PENALTY =~ $pair ]] &&
+        (( ${QUOTA%/*} <= 1000000 && ${QUOTA#*/} <= 86400 && ${PENALTY#*/} <= 86400 &&
+           ${PENALTY%/*} < ${LIMIT%/*} && ${PENALTY%/*} < ${LIMIT#*/} ))
+}
+
+prompt_shaper() {
+    local dynamic='' fallback=100/30
+    if [[ $ONLY == shaper ]]; then
+        fallback=status
+        log 'На IPv4, не на UUID. status — посмотреть, off — отключить. Новый лимит заменяет старый.'
+    fi
+    while :; do
+        QUOTA='' PENALTY='' dynamic=''
+        prompt LIMIT 'Скачивание/отдача, Мбит/с на IP (например 100/30)' "$fallback"
+        if ! valid_shaper; then warn "$SHAPER_RULE"; continue; fi
+        [[ $LIMIT != status && $LIMIT != off ]] || return 0
+        choose dynamic 'Временно снижать скорость после превышения квоты?' нет
+        if ((dynamic)); then
+            prompt QUOTA 'Квота: МиБ/секунды, отдельно на каждое направление' 500/60
+            prompt PENALTY 'Сниженная скорость/длительность в секундах (например 10/120)'
+        fi
+        if valid_shaper; then return 0; fi
+        warn "$SHAPER_RULE"
+    done
 }
 
 valid_node_name() {
@@ -1025,6 +1092,9 @@ collect_settings() {
 }
 
 validate_settings() {
+    if [[ -n $LIMIT && $LIMIT != status && $LIMIT != off && $WS == 0 && $INBOUND_PORTS == none ]]; then
+        die 'Нет клиентских портов для шейпера. Сначала опубликуйте их через --only ports.'
+    fi
     valid_node_name "$NAME" || die "$NAME_RULE"
     if ! valid_node_ip "$MGMT_IP" || ! valid_node_ip "$CLIENT_IP"; then die 'некорректный IPv4 сервера'; fi
     CLIENT_IFACE=${CLIENT_IFACE:-$IFACE}
@@ -1266,6 +1336,308 @@ fi
 SH
 }
 
+# The external port belongs to nginx or to a Docker publication, never to
+# the loopback hop from nginx to Xray. Use a separate map per direction.
+shaper_scope() {
+    local ports=443/tcp
+    if ((!WS)); then ports=$INBOUND_PORTS; fi
+    printf '%s %s %s' "$CLIENT_IFACE" "$CLIENT_IP" "$ports"
+}
+
+render_shaper() {
+    local dir=$1 ip binding proto quota=${QUOTA:-0/0} penalty=${PENALTY:-0/0}
+    local -a octets bindings=(443/tcp)
+    if ((!WS)); then bindings=("${INBOUNDS[@]}"); fi
+    ((${#bindings[@]})) || die 'Лимит недоступен без клиентских портов.'
+    mkdir -m 700 "$dir"
+    printf '%s %s %s %s\n' "$(shaper_scope)" "$LIMIT" "$quota" "$penalty" > "$dir/policy"
+    IFS=. read -r -a octets <<< "$CLIENT_IP"
+    printf -v ip '%02x' "${octets[@]}"
+    {
+        printf '#define LOCAL_IP 0x%sU\n' "$ip"
+        printf '#define DOWNLOAD %sULL\n#define UPLOAD %sULL\n' "${LIMIT%/*}" "${LIMIT#*/}"
+        printf '#define QUOTA_BYTES %sULL\n#define WINDOW_NS %sULL\n' \
+            "$(( ${quota%/*} * 1048576 ))" "$(( ${quota#*/} * 1000000000 ))"
+        printf '#define PENALTY %sULL\n#define PENALTY_NS %sULL\n' \
+            "${penalty%/*}" "$(( ${penalty#*/} * 1000000000 ))"
+        printf 'static inline int published(unsigned binding) {\n    switch (binding) {\n'
+        for binding in "${bindings[@]}"; do
+            proto=6
+            if [[ $binding == */udp ]]; then proto=17; fi
+            printf '    case (%dU << 16) | %dU:\n' "$proto" "${binding%/*}"
+        done
+        printf '        return 1;\n    default: return 0;\n    }\n}\n'
+        cat <<'BPF'
+#include <linux/bpf.h>
+#include <linux/if_ether.h>
+#include <linux/ip.h>
+#include <linux/pkt_cls.h>
+#include <bpf/bpf_endian.h>
+#include <bpf/bpf_helpers.h>
+
+struct client {
+    __u64 next, start, bytes, until;
+};
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 65536);
+    __type(key, __be32);
+    __type(value, struct client);
+} clients SEC(".maps");
+
+// Kernels such as 5.15 cannot store spin locks in an LRU hash. Stripe
+// locks, not rate buckets: two addresses never share quota or queue time.
+struct guard { struct bpf_spin_lock lock; };
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 4096);
+    __type(key, __u32);
+    __type(value, struct guard);
+} guards SEC(".maps");
+
+static __always_inline int limit(struct __sk_buff *skb, int upload, int pace)
+{
+    struct iphdr ip;
+    __be16 ports[2];
+    if (bpf_skb_load_bytes(skb, ETH_HLEN, &ip, sizeof(ip)) || ip.version != 4 ||
+        ip.ihl < 5 || (ip.frag_off & bpf_htons(0x1fff)) ||
+        (upload ? ip.daddr : ip.saddr) != bpf_htonl(LOCAL_IP) ||
+        bpf_skb_load_bytes(skb, ETH_HLEN + 4 * ip.ihl, ports, sizeof(ports)) ||
+        !published(((__u32)ip.protocol << 16) | bpf_ntohs(ports[upload])))
+        return TC_ACT_UNSPEC;
+
+    __be32 peer = upload ? ip.saddr : ip.daddr;
+    struct client *c = bpf_map_lookup_elem(&clients, &peer);
+    if (!c) {
+        struct client empty = {};
+        bpf_map_update_elem(&clients, &peer, &empty, BPF_NOEXIST);
+        c = bpf_map_lookup_elem(&clients, &peer);
+        if (!c) return TC_ACT_UNSPEC;
+    }
+    __u32 stripe = (peer * 2654435761U) >> 20;
+    struct guard *g = bpf_map_lookup_elem(&guards, &stripe);
+    if (!g) return TC_ACT_UNSPEC;
+    __u64 now = bpf_ktime_get_ns(), len = skb->len, earliest = pace ? skb->tstamp : 0;
+    __u64 rate = upload ? UPLOAD : DOWNLOAD;
+    bpf_spin_lock(&g->lock);
+    if (QUOTA_BYTES) {
+        if (c->until && now >= c->until) {
+            c->until = 0;
+            c->start = 0;
+        }
+        if (!c->until && (!c->start || now >= c->start + WINDOW_NS)) {
+            c->start = now;
+            c->bytes = 0;
+        }
+        if (c->until) rate = PENALTY;
+    }
+    // Charge accepted bytes, including GSO/GRO batches. A full queue drops
+    // excess traffic; dropped bytes cannot extend a penalty indefinitely.
+    __u64 departure = c->next > now ? c->next : now;
+    if (earliest > departure) departure = earliest;
+    if (departure > now + (pace ? 250000000ULL : 50000000ULL)) {
+        bpf_spin_unlock(&g->lock);
+        return TC_ACT_SHOT;
+    }
+    if (QUOTA_BYTES && !c->until) {
+        c->bytes += len;
+        if (c->bytes > QUOTA_BYTES) {
+            c->until = now + PENALTY_NS;
+            rate = PENALTY;
+        }
+    }
+    c->next = departure + (len * 8000ULL + rate - 1) / rate;
+    bpf_spin_unlock(&g->lock);
+    if (pace) skb->tstamp = departure;
+    return TC_ACT_UNSPEC;
+}
+
+SEC("tc/up") int remna_up(struct __sk_buff *s) { return limit(s, 1, 0); }
+SEC("tc/down") int remna_down(struct __sk_buff *s) { return limit(s, 0, 1); }
+SEC("tc/police") int remna_police(struct __sk_buff *s) { return limit(s, 0, 0); }
+char remna_license[] SEC("license") = "GPL";
+BPF
+    } > "$dir/limit.c"
+    cat > "$dir/control" <<'PY'
+# Managed by remna-install
+import hashlib, json, pathlib, subprocess, sys
+
+base = pathlib.Path(__file__).parent
+mode = sys.argv[1]
+dev, address, ports, rates, quota, penalty = (base / 'policy').read_text().split()
+obj = base / ('remna-' + hashlib.sha256((base / 'limit.c').read_bytes()).hexdigest()[:16] + '.o')
+pref, handle = '47831', '0x524d'
+
+def tc(*args, show=False):
+    cmd = ['tc', '-j', *args] if show else ['tc', *args]
+    result = subprocess.run(cmd, check=True, stdout=subprocess.PIPE if show else None)
+    if show:
+        return json.loads(result.stdout)
+
+if mode == 'build':
+    subprocess.run(['clang', '-O2', '-g', '-target', 'bpf', '-fno-jump-tables',
+                    '-I/usr/include/x86_64-linux-gnu', '-c', str(base / 'limit.c'), '-o', str(obj)], check=True)
+    sys.exit(0)
+
+if mode not in ('apply', 'stop', 'check', 'preflight'):
+    sys.exit('Неизвестная операция шейпера')
+if mode == 'stop' and not (pathlib.Path('/sys/class/net') / dev).exists():
+    sys.exit(0)
+queues = tc('qdisc', 'show', 'dev', dev, show=True)
+root = next((q['kind'] for q in queues if q.get('root')), '')
+leaves = [q for q in queues if q['kind'] not in ('clsact', 'ingress', 'mq')]
+fq = root in ('fq', 'mq') and leaves and all(q['kind'] == 'fq' and
+    q.get('options', {}).get('pacing', True) for q in leaves)
+sections = {'ingress': 'tc/up', 'egress': 'tc/down' if fq else 'tc/police'}
+
+def attached(hook):
+    entries = [entry for entry in tc('filter', 'show', 'dev', dev, hook, show=True)
+               if entry.get('pref') == int(pref) and entry.get('chain', 0) == 0]
+    if not entries:
+        return False
+    rules = [entry for entry in entries if 'options' in entry]
+    if len(rules) == 1 and rules[0]['kind'] == 'bpf' and rules[0]['protocol'] == 'ip':
+        opt = rules[0]['options']
+        if int(str(opt.get('handle', 0)), 0) == int(handle, 0):
+            for section in ('tc/up','tc/down','tc/police'):
+                if opt.get('bpf_name') == f'{obj.name}:[{section}]':
+                    return section
+    sys.exit(f'{dev} {hook}: приоритет {pref} занят чужим фильтром. Не изменяю его.')
+
+def detach(hook):
+    if attached(hook):
+        tc('filter', 'del', 'dev', dev, hook, 'protocol', 'ip', 'pref', pref, 'handle', handle, 'bpf')
+
+if not any(q['kind'] == 'clsact' for q in queues):
+    if mode == 'stop':
+        sys.exit(0)
+    if mode == 'check' or any(q['kind'] == 'ingress' for q in queues):
+        sys.exit(f'{dev}: clsact недоступен, чужие очереди не заменяются')
+    if mode == 'apply':
+        tc('qdisc', 'add', 'dev', dev, 'clsact')
+    else:
+        sys.exit(0)
+
+present = {hook: attached(hook) for hook in sections}
+if mode == 'stop':
+    for hook in sections:
+        detach(hook)
+    sys.exit(0)
+if mode == 'preflight':
+    sys.exit(0)
+added = []
+try:
+    for hook, section in sections.items():
+        if mode == 'apply' and not present[hook]:
+            tc('filter', 'add', 'dev', dev, hook, 'protocol', 'ip', 'pref', pref, 'handle', handle,
+               'bpf', 'da', 'obj', str(obj), 'sec', section)
+            added.append(hook)
+        if attached(hook) != section:
+            sys.exit(f'{dev} {hook}: фильтр не соответствует настройкам; повторите --only shaper с лимитом')
+except BaseException:
+    for hook in added:
+        detach(hook)
+    raise
+print(f'Шейпер: {dev} · {address} · {ports} · на IPv4 ↓/↑ {rates} Мбит/с')
+if quota != '0/0':
+    mib, window = quota.split('/')
+    speed, duration = penalty.split('/')
+    print(f'После {mib} МиБ за {window} с: {speed} Мбит/с на {duration} с, отдельно в каждом направлении.')
+print('Скачивание: fq + EDT.' if fq else 'Нет активной fq: для скачивания превышения отбрасываются.')
+PY
+}
+
+shaper_unit() {
+    cat <<EOF
+# Managed by remna-install
+[Unit]
+Description=RemnaNode per-client IPv4 bandwidth limits
+Wants=network-online.target
+After=network-online.target remna-address.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/python3 -I $SHAPER_DIR/control apply
+ExecStop=/usr/bin/python3 -I $SHAPER_DIR/control stop
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+shaper_status() {
+    local dev address ports rest
+    if [[ ! -e $SHAPER_DIR && ! -e $SHAPER_UNIT ]]; then log 'Шейпер выключен.'; return; fi
+    read -r dev address ports rest < "$SHAPER_DIR/policy"
+    [[ "$dev $address $ports" == "$(shaper_scope)" && -n $rest ]] || die 'Шейпер настроен для другой сети или портов.'
+    if ! systemctl is-enabled --quiet remna-shaper.service || ! systemctl is-active --quiet remna-shaper.service; then
+        die 'Служба remna-shaper не активна или не включена в автозапуск.'
+    fi
+    python3 -I "$SHAPER_DIR/control" check
+}
+
+configure_shaper() (
+    local unit=remna-shaper.service candidate=$WORK_DIR/shaper backup=$WORK_DIR/old-shaper
+    local previous=0
+    if [[ $LIMIT == status ]]; then shaper_status; return; fi
+    shaper_unit > "$WORK_DIR/$unit"
+    if [[ -e $SHAPER_DIR || -L $SHAPER_DIR || -e $SHAPER_UNIT || -L $SHAPER_UNIT ]]; then
+        if [[ -L $SHAPER_UNIT || -L $SHAPER_DIR || ! -f $SHAPER_DIR/policy || ! -f $SHAPER_DIR/control ]] ||
+            ! cmp -s "$WORK_DIR/$unit" "$SHAPER_UNIT"; then
+            die 'Служба шейпера изменена вручную. Не перезаписываю её.'
+        fi
+        previous=1
+    fi
+    if [[ $LIMIT == off ]]; then
+        if ((previous)); then
+            systemctl stop "$unit"
+            python3 -I "$SHAPER_DIR/control" stop
+            systemctl disable "$unit"
+            mv -T "$SHAPER_DIR" "$backup"
+            rm -- "$SHAPER_UNIT"
+            systemctl daemon-reload
+        fi
+        ok 'Лимит снят. Корневая очередь и чужие фильтры не изменялись.'
+        return
+    fi
+    valid_shaper || die "$SHAPER_RULE"
+    [[ $(address_info "$CLIENT_IP") == "$CLIENT_IFACE "* && $(<"/sys/class/net/$CLIENT_IFACE/type") == 1 ]] ||
+        die 'Нужен клиентский IPv4 на Ethernet-интерфейсе.'
+    render_shaper "$candidate"
+    if ((previous)) && diff -qr --exclude='*.o' "$candidate" "$SHAPER_DIR" >/dev/null && (shaper_status); then return; fi
+    if ((!previous)) && systemctl cat "$unit" >/dev/null 2>&1; then die "Уже есть чужая служба $unit"; fi
+    if ! command -v clang >/dev/null || [[ ! -r /usr/include/bpf/bpf_helpers.h || ! -r /usr/include/linux/bpf.h ]]; then
+        ensure_packages clang libbpf-dev linux-libc-dev
+    fi
+    python3 -I "$candidate/control" build
+    if ((previous)); then
+        python3 -I "$SHAPER_DIR/control" preflight
+        systemctl stop "$unit"
+        python3 -I "$SHAPER_DIR/control" stop
+        mv -T "$SHAPER_DIR" "$backup"
+    else
+        python3 -I "$candidate/control" preflight
+    fi
+    trap 'set +e
+          warn "Лимит не применён. Восстанавливаю прежнее состояние."
+          systemctl stop "$unit" 2>/dev/null
+          if [[ -d $SHAPER_DIR ]]; then mv -T "$SHAPER_DIR" "$WORK_DIR/failed-shaper"; fi
+          if ((previous)); then
+              mv -T "$backup" "$SHAPER_DIR" && systemctl enable --now "$unit" || warn "Не удалось восстановить $unit"
+          else
+              systemctl disable "$unit" 2>/dev/null
+              rm -f -- "$SHAPER_UNIT"
+              systemctl daemon-reload
+          fi' EXIT
+    mv -T "$candidate" "$SHAPER_DIR"
+    if ((!previous)); then
+        install -m 644 "$WORK_DIR/$unit" "$SHAPER_UNIT"
+        systemctl daemon-reload
+    fi
+    systemctl enable --now "$unit"
+    shaper_status
+    trap - EXIT
+)
+
 render_address_unit() {
     local action="ip address replace $CLIENT_IP/$CLIENT_PREFIX dev $IFACE" before=docker.service
     if ((WS)); then before="nginx.service $before"; fi
@@ -1499,6 +1871,13 @@ show_summary() {
     summary_heading 'Компоненты'
     summary_outbound 'WARP' warp "$WARP_JSON" WireGuard
     summary_outbound 'Psiphon' psiphon "$SOCKS_GATEWAY" SOCKS5
+    if [[ " ${FAILED[*]} " == *' shaper '* ]]; then
+        summary_row 'Шейпер' '[!] --only shaper' "$UI_RED"
+    elif [[ -f $SHAPER_DIR/policy ]]; then
+        local rates
+        read -r _ _ _ rates _ < "$SHAPER_DIR/policy"
+        summary_row 'Лимит на IP' "$rates Мбит/с (DL/UL)"
+    fi
     if [[ " ${FAILED[*]} " == *' optimize '* ]]; then
         summary_row 'Оптимизация' '[!] --only optimize' "$UI_RED"
     elif ((TUNED)); then
@@ -1569,6 +1948,10 @@ render_all() {
         render_local_outbounds > "$target/xray-local/$LOCAL_OUTBOUNDS"
         render_summary > "$target/panel-summary.md"
         settings > "$target/settings.conf"
+        if [[ -n $LIMIT ]]; then
+            render_shaper "$target/shaper"
+            shaper_unit > "$target/remna-shaper.service"
+        fi
     fi
     if [[ $NETWORK_MODE == dual ]]; then
         render_address_unit > "$target/remna-address.service"
@@ -1692,7 +2075,7 @@ prepare_secret() {
 # A successful dig exit code alone also covers SERVFAIL and empty answers.
 probe_resolver() {
     local answer
-    answer=$(dig -r +time=3 +tries=1 +noall +comments +answer "@$1" github.com. A) || return 1
+    answer=$(dig -r +time=3 +tries=1 +noall +comments +answer ${1:+"@$1"} github.com. A) || return 1
     [[ $answer == *'status: NOERROR,'* ]] &&
         awk '$3=="IN" && $4=="A" && $5!="0.0.0.0" {ok=1} END {exit !ok}' <<< "$answer"
 }
@@ -1707,26 +2090,47 @@ probe_upstreams() {
             warn "DNS $server не вернул A-ответ. Проверьте доступ к DNS на VPS."
         fi
     done
-    ((available)) || die 'Не отвечает ни один из двух DNS. Системные настройки не изменены.'
+    ((available))
 }
 
+# An active service alone does not prove it owns resolv.conf. Only configure
+# a manager through its own interface; never replace its generated file.
 resolver_backend() {
-    local target
+    local target owner=managed
     target=$(readlink -f /etc/resolv.conf) || die 'не удалось определить владельца /etc/resolv.conf'
+    [[ -f $target && -r $target ]] || die 'нет доступного файла /etc/resolv.conf'
     case $target in
         /run/systemd/resolve/stub-resolv.conf|/usr/lib/systemd/resolv.conf|/run/systemd/resolve/resolv.conf)
             systemctl is-active --quiet systemd-resolved || die 'systemd-resolved не запущен'
-            printf 'resolved\n' ;;
-        /etc/resolv.conf)
-            if systemctl is-active --quiet systemd-resolved && grep -Eq '^[[:space:]]*nameserver[[:space:]]+127\.0\.0\.53([[:space:]]|$)' "$target"; then
-                printf 'resolved\n'
-            elif systemctl is-active --quiet NetworkManager resolvconf || grep -Eqi '^#.*(NetworkManager|resolvconf|dhcpcd)' "$target"; then
-                die 'DNS управляется сетевым менеджером. Настройте порядок DNS в нём, не заменяя /etc/resolv.conf.'
-            else
-                printf 'static\n'
+            owner=resolved ;;
+        /run/resolvconf/resolv.conf)
+            if [[ -x /etc/resolvconf/update.d/libc ]] && resolvconf --updates-are-enabled 2>/dev/null; then
+                owner=resolvconf
             fi ;;
-        *) die "Неизвестный менеджер DNS ($target). Ссылка /etc/resolv.conf не изменена." ;;
+        /etc/resolv.conf|/run/NetworkManager/resolv.conf)
+            if systemctl is-active --quiet systemd-resolved && grep -Eq '^[[:space:]]*nameserver[[:space:]]+127\.0\.0\.53([[:space:]]|$)' "$target"; then
+                owner=resolved
+            elif grep -qi '^# Generated by NetworkManager' "$target"; then
+                if systemctl is-active --quiet NetworkManager && command -v nmcli >/dev/null; then owner=NetworkManager; fi
+            elif grep -qi '^# Generated by resolvconf' "$target"; then
+                if [[ $(resolvconf --version 2>/dev/null) == openresolv\ * ]]; then owner=openresolv; fi
+            elif grep -qi '^# Generated by dhcpcd' "$target"; then
+                if [[ -d /run/dhcpcd/hook-state/resolv.conf ]]; then owner=dhcpcd; fi
+            elif [[ $target == /etc/resolv.conf ]] && ! systemctl is-active --quiet NetworkManager resolvconf dhcpcd &&
+                ! grep -Eqi '^[[:space:]]*#.*(NetworkManager|resolvconf|dhcpcd)' "$target"; then
+                owner=static
+            fi ;;
     esac
+    printf '%s\n' "$owner"
+}
+
+resolver_order_ok() {
+    awk -v first="$DNS_PRIMARY" -v second="$DNS_SECONDARY" '
+        {sub(/[#;].*/, "")}
+        $1=="nameserver" && n<2 {ns[++n]=$2}
+        $1=="options" {for (i=2; i<=NF; i++) if ($i=="rotate") rotate=1}
+        END {exit !(ns[1]==first && ns[2]==second && !rotate)}
+    ' /etc/resolv.conf
 }
 
 verify_resolver() {
@@ -1739,15 +2143,28 @@ verify_resolver() {
             die 'Проверьте порядок глобальных DNS и маршрут ~. в resolvectl. Для настройки: --only dns.'
         fi
     fi
-    if [[ $backend == static || $(readlink -f /etc/resolv.conf) == /run/systemd/resolve/resolv.conf ]]; then
-        servers=$(awk '$1=="nameserver" {print $2; if (++n==2) exit}' /etc/resolv.conf)
-        if [[ $servers != "$DNS_PRIMARY"$'\n'"$DNS_SECONDARY" ]] ||
-            grep -Eq '^[[:space:]]*options[[:space:]]+([^#;]*[[:space:]])?rotate([[:space:]]|$)' /etc/resolv.conf; then
-            die 'Порядок DNS отличается от ожидаемого. Для настройки: --only dns.'
-        fi
+    if ! timeout 12 getent ahostsv4 github.com. >/dev/null || ! probe_resolver; then
+        die 'Системный DNS не вернул IPv4 для github.com. Проверьте /etc/resolv.conf и доступ к DNS на VPS.'
     fi
-    timeout 12 getent ahostsv4 github.com. >/dev/null || die 'Системный резолвер не разрешает github.com'
+    if [[ $backend != resolved || $(readlink -f /etc/resolv.conf) == /run/systemd/resolve/resolv.conf ]] && ! resolver_order_ok; then
+        case $backend in
+            managed) warn "DNS управляется извне. Оставляю текущие настройки; порядок $DNS_PRIMARY → $DNS_SECONDARY не подтверждён." ;;
+            dhcpcd) warn 'dhcpcd применит приоритет DNS при следующем обновлении аренды. Не переподнимаю интерфейс.' ;;
+            *) die 'Порядок DNS отличается от ожидаемого. Для настройки: --only dns.' ;;
+        esac
+        ok 'Текущий системный DNS разрешает github.com.'
+        return
+    fi
     ok "Системный DNS ($backend): $DNS_PRIMARY, резерв $DNS_SECONDARY; разрешение имён работает"
+}
+
+reload_resolver() {
+    case $1 in
+        resolved) systemctl restart systemd-resolved ;;
+        NetworkManager) nmcli general reload conf,dns-rc ;;
+        # The Debian libc hook creates a new, system-wide resolv.conf.
+        resolvconf|openresolv) (umask 022; resolvconf -u) ;;
+    esac
 }
 
 # EXIT handlers use their caller's local transaction state, like rollback_deploy.
@@ -1758,30 +2175,80 @@ rollback_dns() {
     if ((added_hook)); then rm -f -- "$hook"; fi
     if ((changed)); then
         warn 'Ошибка DNS. Возвращаю прежние настройки.'
-        if [[ $backend == resolved ]]; then
-            rm -f -- "$target"
-            systemctl restart systemd-resolved || warn 'Проверьте systemd-resolved'
-        else
+        if [[ -f $WORK_DIR/resolver.old ]]; then
             cp -p -- "$WORK_DIR/resolver.old" "$target" || warn "Восстановите $target из резервной копии"
+        else
+            rm -f -- "$target"
         fi
+        reload_resolver "$backend" || warn "Проверьте настройки DNS ($backend) после отката."
     fi
     exit "$status"
 }
 
-configure_resolver() (
-    local backend target=/etc/resolv.conf candidate=$WORK_DIR/resolver.new
+system_dns() (
+    local backend target=/etc/resolv.conf candidate=$WORK_DIR/resolver.new config
     local hook=/etc/dhcp/dhclient-enter-hooks.d/90-remna-dns
     local changed=0 added_hook=0
-    backend=$(resolver_backend)
-    probe_upstreams
-    if [[ $backend == resolved ]]; then
+    backend=$(resolver_backend) || exit 1
+    if ! probe_upstreams; then
+        if [[ $backend == static || $backend == resolved ]]; then
+            die 'Не отвечает ни один из двух DNS. Системные настройки не изменены.'
+        fi
+        backend=managed
+    fi
+    # A local cache or split DNS can serve private zones. Do not bypass it.
+    if [[ $backend != static && $backend != resolved ]]; then
+        if [[ $1 == check ]] || grep -Eq '^[[:space:]]*nameserver[[:space:]]+(127\.|::1([[:space:]]|$))|^[[:space:]]*options[[:space:]].*\<rotate\>' /etc/resolv.conf; then
+            backend=managed
+        fi
+    fi
+    if [[ $1 == check || $backend == managed ]]; then
+        verify_resolver "$backend"
+        exit 0
+    fi
+    case $backend in
+    NetworkManager)
+        target=/etc/NetworkManager/conf.d/90-remna-install.conf
+        # Global DNS replaces connection-specific searches and options too.
+        printf '[global-dns-domain-*]\nservers=%s,%s\n' "$DNS_PRIMARY" "$DNS_SECONDARY" > "$candidate"
+        if [[ -L $target ]] || { [[ -e $target ]] && ! cmp -s "$target" "$candidate"; } ||
+            grep -Eq '^[[:space:]]*(search|domain|options)[[:space:]]' /etc/resolv.conf ||
+            ! config=$(NetworkManager --print-config 2>/dev/null) ||
+            grep -Eq '^dns=(none|unmanaged|dnsmasq|systemd-resolved|dnsconfd)|^rc-manager=unmanaged' <<< "$config" ||
+            { [[ ! -e $target ]] && grep -Eq '^\[global-dns' <<< "$config"; }; then
+            verify_resolver managed
+            exit 0
+        fi
+        (umask 022; mkdir -p /etc/NetworkManager/conf.d) ;;
+    resolvconf|openresolv|dhcpcd)
+        target=/etc/resolv.conf.head
+        if [[ $backend == resolvconf ]]; then target=/etc/resolvconf/resolv.conf.d/head; fi
+        # Keep package headers and administrator overrides. dhcpcd reads the
+        # head on lease renewal; forcing a rebind would also reset routes.
+        if [[ -L $target || ( -e $target && ! -f $target ) ]]; then
+            verify_resolver managed
+            exit 0
+        fi
+        if [[ -s $target ]] && grep -Eq '^[[:space:]]*[^#[:space:]]' "$target"; then
+            if ! grep -Fxq '# remna-install' "$target"; then
+                verify_resolver managed
+                exit 0
+            fi
+            cp -- "$target" "$candidate"
+        else
+            {
+                if [[ -s $target ]]; then awk '{print}' "$target"; fi
+                printf '# remna-install\nnameserver %s\nnameserver %s\n' "$DNS_PRIMARY" "$DNS_SECONDARY"
+            } > "$candidate"
+        fi ;;
+    resolved)
         # FallbackDNS is only used in the absence of DNS information. Both
         # upstreams belong to one ordered scope; ~. takes priority over DHCP.
         target=/etc/systemd/resolved.conf.d/90-remna-install.conf
         printf '[Resolve]\nDNS=\nDNS=%s %s\nFallbackDNS=\nDomains=~.\n' "$DNS_PRIMARY" "$DNS_SECONDARY" > "$candidate"
         install -d -m 755 /etc/systemd/resolved.conf.d
-        protect_config "$target" "$candidate"
-    else
+        protect_config "$target" "$candidate" ;;
+    static)
         [[ -f $target && ! -L $target ]] || die 'ожидался обычный /etc/resolv.conf'
         {
             printf 'nameserver %s\nnameserver %s\n' "$DNS_PRIMARY" "$DNS_SECONDARY"
@@ -1794,8 +2261,8 @@ configure_resolver() (
         if [[ -x /sbin/dhclient-script && -d ${hook%/*} ]]; then
             printf '# Managed by remna-install; sourced by dhclient.\nif [ ! -L /etc/resolv.conf ]; then\n    new_domain_name_servers="%s %s"\nfi\n' "$DNS_PRIMARY" "$DNS_SECONDARY" > "$WORK_DIR/dns-hook"
             protect_config "$hook" "$WORK_DIR/dns-hook"
-        fi
-    fi
+        fi ;;
+    esac
 
     trap 'rollback_dns "$?"' EXIT
     if [[ -f $WORK_DIR/dns-hook && ! -e $hook ]]; then
@@ -1803,13 +2270,15 @@ configure_resolver() (
         install -m 755 "$WORK_DIR/dns-hook" "$hook"
     fi
     if ! cmp -s "$candidate" "$target"; then
-        if [[ $backend == static ]]; then
-            cp -p -- "$target" "$WORK_DIR/resolver.old"
-            if [[ ! -e $STATE_DIR/resolv.conf.original ]]; then install -m 600 "$target" "$STATE_DIR/resolv.conf.original"; fi
+        if [[ -f $target ]]; then cp -p -- "$target" "$WORK_DIR/resolver.old"; fi
+        if [[ $backend == static && ! -e $STATE_DIR/resolv.conf.original ]]; then
+            install -m 600 "$target" "$STATE_DIR/resolv.conf.original"
         fi
         changed=1
         install -m 644 "$candidate" "$target"
-        if [[ $backend == resolved ]]; then systemctl restart systemd-resolved; fi
+        reload_resolver "$backend"
+    elif [[ $backend != static && $backend != resolved ]] && ! resolver_order_ok; then
+        reload_resolver "$backend"
     fi
     verify_resolver "$backend"
     trap - EXIT
@@ -2110,6 +2579,13 @@ install_psiphon() {
 }
 
 load_components() {
+    if [[ -e $STATE_DIR/node.images || -L $STATE_DIR/node.images ]]; then
+        local image_re='^remnawave/node@sha256:[0-9a-f]{64}$' extra
+        [[ -f $STATE_DIR/node.images && ! -L $STATE_DIR/node.images ]] &&
+            read -r NODE_IMAGE PREVIOUS_IMAGE extra < "$STATE_DIR/node.images" &&
+            [[ $NODE_IMAGE =~ $image_re && $PREVIOUS_IMAGE =~ $image_re && -z $extra ]] ||
+            die 'повреждена фиксация образов в node.images'
+    fi
     if [[ -s $STATE_DIR/warp-out.json ]]; then WARP_JSON=$STATE_DIR/warp-out.json; fi
     if [[ -s $STATE_DIR/psiphon.gateway ]]; then
         SOCKS_GATEWAY=$(<"$STATE_DIR/psiphon.gateway")
@@ -2626,8 +3102,10 @@ deploy_node() (
     check_compose_owner
     docker compose --project-name remna-node --project-directory "$NODE_DIR" --env-file "$envfile" -f "$candidate" config --quiet
     [[ ! -L $NODE_DIR/xray-local ]] || die 'каталог выходов не должен быть символической ссылкой'
-    install -d -m 700 "$NODE_DIR/xray-local"
-    prepare_node_logs
+    if [[ $ONLY != update && $ONLY != rollback ]]; then
+        install -d -m 700 "$NODE_DIR/xray-local"
+        prepare_node_logs
+    fi
     if [[ -s $file ]] && ! cmp -s "$file" "$candidate"; then
         install -m 600 "$file" "$WORK_DIR/previous.yaml"
         install -m 600 "$file" "$STATE_DIR/compose.previous.yaml"
@@ -2652,7 +3130,7 @@ deploy_node() (
             die 'nginx не принял новые лимиты. Восстановлен прежний конфиг; повторите --only optimize.'
         fi
     fi
-    if ((TUNED)); then : > "$STATE_DIR/limits.enabled"; fi
+    if ((TUNED)) && [[ ! -e $STATE_DIR/limits.enabled ]]; then : > "$STATE_DIR/limits.enabled"; fi
     trap - EXIT
 )
 
@@ -2666,6 +3144,112 @@ migrate_http() {
         die 'не удалось применить новый маршрут WS. Отменяю переход.'
     fi
 }
+
+# Resolve the official tag before touching Compose. Never deploy a floating
+# reference or pick an arbitrary RepoDigests entry from a multi-tag image.
+resolve_node_image() {
+    local tag=${NODE_VERSION:-latest}
+    curl -qfsS --proto '=https' --connect-timeout 10 --max-time 30 \
+        "https://hub.docker.com/v2/namespaces/remnawave/repositories/node/tags/$tag" |
+        python3 -I -c '
+import json, re, sys
+try:
+    tag = json.load(sys.stdin)
+except ValueError:
+    sys.exit("Нет метаданных Docker Hub")
+if not (tag.get("name") == sys.argv[1] and re.fullmatch(r"sha256:[0-9a-f]{64}", tag.get("digest", ""))
+        and any(i.get("os") == "linux" and i.get("architecture") == "amd64" for i in tag.get("images", []))):
+    sys.exit("Не найден digest remnawave/node для linux/amd64")
+print("remnawave/node@" + tag["digest"])' "$tag"
+}
+
+verify_node_image() {
+    local id
+    id=$(docker image inspect --format '{{.Id}}' "$NODE_IMAGE")
+    [[ -n $id && $(docker inspect -f '{{.Image}}' remnanode) == "$id" ]] ||
+        die 'Образ контейнера не совпал с закреплённым digest RemnaNode.'
+    ok "RemnaNode: $NODE_IMAGE"
+}
+
+# A node can be waiting for its first panel profile. If Xray was running,
+# accepting API connections alone is not a successful update.
+verify_updated_node() {
+    local had_xray=$1
+    verify_node_image
+    if ((WS)); then
+        [[ $(docker port remnanode "$NODE_PORT/tcp") == "$MGMT_IP:$NODE_PORT" &&
+           $(docker port remnanode "$WS_PORT/tcp") == "127.0.0.1:$WS_PORT" &&
+           $(docker port remnanode "$TCP_PORT/tcp") == "127.0.0.1:$TCP_PORT" ]] || die 'Изменились привязки портов.'
+    else
+        verify_publications
+    fi
+    verify_profile "$STATE_DIR/xray-profile.json"
+    if ((had_xray)); then
+        timeout 65 docker exec remnanode sh -ec '
+            until [ "$(/command/s6-svstat -o up /run/service/xray)" = true ]; do sleep 1; done
+        ' || die 'Xray не вернулся после смены образа.'
+    fi
+    local live
+    live=$(docker exec remnanode /command/s6-svstat -o up /run/service/xray)
+    if [[ $live != true ]]; then
+        [[ $live == false ]] || die 'Не удалось проверить процесс Xray после смены образа.'
+        ((had_xray == 0)) || die 'Xray остановился после обновления.'
+        warn 'До обновления Xray не работал и пока не запущен. После назначения профиля выполните --check.'
+        return
+    fi
+    if ((WS)); then
+        if ! wait_listener "$WS_PORT" 10 || ! wait_listener "$TCP_PORT" 10; then die 'Xray не восстановил порты WS/TCP.'; fi
+        check_ws_upgrade
+    else
+        check_inbound_listeners
+    fi
+    reconcile_outbounds check
+}
+
+update_node_image() (
+    local old=$NODE_IMAGE target confirm='' had_xray=0 state
+    check_managed_compose
+    verify_node_image
+    if [[ $ONLY == rollback ]]; then
+        [[ -n $PREVIOUS_IMAGE ]] || die 'Нет предыдущего образа после успешного обновления.'
+        target=$PREVIOUS_IMAGE
+    elif [[ $NODE_VERSION == sha256:* ]]; then
+        target=remnawave/node@$NODE_VERSION
+    else
+        log "Проверяю remnawave/node:${NODE_VERSION:-latest} в Docker Hub"
+        target=$(resolve_node_image) || die 'Не удалось определить версию. Действующая нода не изменена.'
+    fi
+    if [[ $old == "$target" ]]; then ok 'Этот образ уже установлен. Контейнер не перезапускался.'; return; fi
+    [[ -s $NODE_DIR/xray-local/$LOCAL_OUTBOUNDS ]] || die 'Сначала подключите локальные выходы через --only profile.'
+    check_local_mount
+    state=$(docker exec remnanode /command/s6-svstat -o up /run/service/xray)
+    case $state in
+        true) had_xray=1 ;;
+        false) warn 'Xray до обновления не запущен.' ;;
+        *) die 'Не удалось определить состояние Xray.' ;;
+    esac
+    log "Целевой образ: $target"
+    warn 'Смена образа RemnaNode прервёт клиентские подключения. Проверьте совместимость версии с панелью.'
+    if (( ! NON_INTERACTIVE )); then
+        choose confirm 'Пересоздать только RemnaNode?' нет
+        if ((!confirm)); then log 'Изменения отменены.'; return; fi
+    fi
+    if ! docker image inspect "$target" >/dev/null 2>&1; then
+        docker pull "$target" || die 'Загрузка не удалась. Текущий контейнер не изменён.'
+    fi
+    [[ $(docker image inspect -f '{{.Os}}/{{.Architecture}}' "$target") == linux/amd64 ]] || die 'Требуется образ linux/amd64.'
+    NODE_IMAGE=$target
+    render_compose > "$WORK_DIR/compose.yaml"
+    printf '%s %s\n' "$target" "$old" > "$WORK_DIR/node.images"
+    # deploy_node covers Compose and the API; keep rollback armed until the
+    # formerly live inbounds, local outbounds and the durable pin are verified.
+    trap 'rollback_deploy "$?"' EXIT
+    deploy_node
+    verify_updated_node "$had_xray"
+    mv -fT "$WORK_DIR/node.images" "$STATE_DIR/node.images"
+    trap - EXIT
+    ok "RemnaNode: образ закреплён. Предыдущий образ: $old (--only rollback)."
+)
 
 upgrade_node() {
     local current=/etc/nginx/conf.d/remna-node.conf
@@ -3329,6 +3913,7 @@ run_components() {
     if ((WARP)); then optional_step warp install_warp; fi
     if ((PSIPHON)); then optional_step psiphon install_psiphon; fi
     if ((OPTIMIZE)); then optional_step optimize run_optimization; fi
+    if [[ -n $LIMIT ]]; then optional_step shaper configure_shaper; fi
     load_components
     PHASE=verification
     section 'Проверка ноды'
@@ -3546,10 +4131,9 @@ system_info() {
 
 check_node() {
     PHASE=diagnostics
-    local backend state xray_up=1
-    backend=$(resolver_backend)
-    probe_upstreams
-    verify_resolver "$backend"
+    local state xray_up=1
+    verify_node_image
+    system_dns check
     if (( ! WS && ${#INBOUNDS[@]} == 0 )); then
         state=$(docker exec remnanode /command/s6-svstat -o up,exitcode,signum /run/service/xray)
         case $state in
@@ -3610,6 +4194,7 @@ check_node() {
     queues=$(tc qdisc show dev "$IFACE" | awk '$1=="qdisc" && !seen[$2]++ {print $2}' | paste -sd,)
     system_info "$(uname -r)" "$(< /proc/sys/net/ipv4/tcp_congestion_control)" "$(< /proc/sys/net/core/default_qdisc)" "${queues:-нет данных}"
     if ((WS)); then openssl x509 -in "/etc/letsencrypt/live/$WS_DOMAIN/fullchain.pem" -noout -enddate; fi
+    if [[ -e $SHAPER_DIR ]]; then shaper_status; fi
     if ((UI_TTY)); then ok 'Диагностика завершена.'; fi
     printf 'Для проверки пользовательского трафика используйте клиент для назначенного профиля.\n'
 }
@@ -3619,7 +4204,7 @@ check_node() {
 check_managed_compose() {
     [[ ! -L $NODE_DIR/compose.yaml ]] || die 'compose.yaml не должен быть символической ссылкой'
     render_compose > "$WORK_DIR/expected.yaml"
-    cmp -s "$WORK_DIR/expected.yaml" "$NODE_DIR/compose.yaml" || die 'compose.yaml изменён вручную. Публикации не изменены.'
+    cmp -s "$WORK_DIR/expected.yaml" "$NODE_DIR/compose.yaml" || die 'compose.yaml отличается от управляемой конфигурации. Изменения отменены.'
     check_compose_owner
 }
 
@@ -3658,6 +4243,9 @@ stage_publications() {
 change_ports() (
     local old=$INBOUND_PORTS settings_committed=0 summary_committed=0
     local settings_backup=$WORK_DIR/settings.old summary_backup=$WORK_DIR/summary.old
+    if [[ -e $SHAPER_DIR && $INBOUND_PORTS != "$NEW_INBOUND_PORTS" ]]; then
+        die 'Перед сменой портов снимите лимит: --only shaper --limit off. После переноса задайте его снова.'
+    fi
     check_managed_compose
     INBOUND_PORTS=$NEW_INBOUND_PORTS
     validate_settings
@@ -3730,6 +4318,7 @@ upgrade_second_ip() (
     [[ -s $STATE_DIR/settings.conf && -s $STATE_DIR/panel-summary.md && -s $NODE_DIR/compose.yaml && -s $NODE_DIR/.env ]] ||
         die 'нужна завершённая установка этим скриптом'
     [[ $NETWORK_MODE == single ]] || die 'переход на второй IP доступен только из режима single'
+    [[ ! -e $SHAPER_DIR ]] || die 'Перед сменой IP снимите лимит: --only shaper --limit off. После переноса задайте его снова.'
     [[ $CLIENT_IP == "$MGMT_IP" ]] || die 'текущие настройки не являются single-режимом'
     [[ -n $new_ip ]] || die 'укажите новый IP B через --client-ip'
     valid_node_ip "$new_ip" || die 'некорректный новый IP B'
@@ -3815,6 +4404,13 @@ install_node() {
     if [[ $MODE == check ]]; then check_node; return; fi
     if [[ $MODE == check-tcp ]]; then check_tcp; return; fi
     if [[ $ONLY == logs || $ONLY == profile ]]; then upgrade_node; return; fi
+    if [[ $ONLY == update || $ONLY == rollback ]]; then PHASE=$ONLY; update_node_image; return; fi
+    if [[ $ONLY == shaper ]]; then
+        PHASE=shaper
+        if [[ -z $LIMIT ]]; then prompt_shaper; fi
+        configure_shaper
+        return
+    fi
     if [[ $ONLY == ports ]]; then PHASE=ports; change_ports; return; fi
     if [[ $ONLY == second-ip ]]; then PHASE=second-ip; upgrade_second_ip; return; fi
     if [[ $ONLY == routing ]]; then
@@ -3825,7 +4421,7 @@ install_node() {
     fi
     if [[ $ONLY == dns ]]; then
         PHASE=dns
-        configure_resolver
+        system_dns apply
         return
     fi
     if [[ $WS == 1 && ( $MODE == install || $ONLY == warp || $ONLY == psiphon ) && -s $STATE_DIR/panel-summary.md ]]; then
@@ -3863,7 +4459,7 @@ UNIT
         configure_routing
         commit_routing
         PHASE=dns
-        configure_resolver
+        system_dns apply
         if ((WS)); then check_dns; fi
         PHASE=preflight
         prepare_secret
