@@ -420,7 +420,11 @@ prompt() {
             WS_DOMAIN|TCP_DOMAIN)
                 answer=${answer,,}
                 if ! valid_domain "$answer"; then warn 'Введите домен без схемы URL и пути.'; continue; fi
-                if [[ $variable == TCP_DOMAIN && $answer == "$WS_DOMAIN" ]]; then warn 'Для TCP нужен другой домен.'; continue; fi ;;
+                if [[ ( $variable == WS_DOMAIN && $answer == "$TCP_DOMAIN" ) ||
+                      ( $variable == TCP_DOMAIN && $answer == "$WS_DOMAIN" ) ]]; then
+                    warn 'Для WS и TCP/TLS нужны разные домены.'
+                    continue
+                fi ;;
             NETWORK_MODE)
                 answer=${answer,,}
                 case $answer in
@@ -1936,6 +1940,16 @@ h1{font:normal clamp(1.7rem,5vw,3rem) Georgia,serif;letter-spacing:-.03em;margin
 HTML
 }
 
+stage_nginx_hosts() {
+    local target=$1
+    render_http > "$target/http.conf"
+    render_stream > "$target/stream.conf"
+    if [[ $MODE == install ]]; then
+        protect_config /etc/nginx/conf.d/remna-node.conf "$target/http.conf"
+        protect_config /etc/nginx/stream-conf.d/remna-node.conf "$target/stream.conf"
+    fi
+}
+
 render_all() {
     local target=$1
     if [[ $MODE == render ]]; then
@@ -1964,8 +1978,7 @@ UNIT
     fi
     ((WS)) || return 0
     render_main_nginx http > "$target/nginx-http.conf"
-    render_http > "$target/http.conf"
-    render_stream > "$target/stream.conf"
+    stage_nginx_hosts "$target"
     if [[ $MODE == render ]]; then
         render_main_nginx tls > "$target/nginx.conf"
         render_profile > "$target/xray-profile.json"
@@ -2284,28 +2297,57 @@ system_dns() (
     trap - EXIT
 )
 
-check_domain_dns() {
-    local domain=$1 expected=${2:-$CLIENT_IP} type reply record records
+# A failed probe returns the reason to the caller, not an exit from the wizard.
+probe_domain_dns() {
+    local domain=$1 type reply record records
     for type in A AAAA; do
         # +short hides SERVFAIL/NXDOMAIN; dig exits zero for both.
-        reply=$(dig -r +time=3 +tries=1 +noall +comments +answer "$domain" "$type") ||
-            die "DNS $domain $type: резолвер не ответил"
-        [[ $reply == *'status: NOERROR,'* ]] || die "DNS $domain $type: запрос неуспешен, проверьте DNS"
-        records=$(awk -v type="$type" '$3=="IN" && $4==type {print $5}' <<< "$reply")
+        if ! reply=$(dig -r +time=3 +tries=1 +noall +comments +answer "$domain" "$type"); then
+            echo "DNS $domain $type: резолвер не ответил"
+            return 1
+        fi
+        if [[ ! $reply =~ status:[[:space:]]+([A-Z0-9]+), ]]; then
+            echo "DNS $domain $type: не удалось прочитать ответ резолвера"
+            return 1
+        fi
+        if [[ ${BASH_REMATCH[1]} != NOERROR ]]; then
+            echo "DNS $domain $type: ${BASH_REMATCH[1]}. Нужна A-запись на $CLIENT_IP и отсутствие AAAA."
+            return 1
+        fi
+        records=$(awk -v type="$type" '$3=="IN" && $4==type {print $5}' <<< "$reply") || die 'не удалось разобрать записи DNS'
         if [[ $type == A ]]; then
-            [[ -n $records ]] || die "DNS $domain ещё не содержит A=$expected"
+            if [[ -z $records ]]; then
+                echo "DNS $domain ещё не содержит A=$CLIENT_IP"
+                return 1
+            fi
             while IFS= read -r record; do
-                [[ $record == "$expected" ]] || die "DNS $domain: A-запись $record не совпадает с ожидаемым $expected"
+                if [[ $record != "$CLIENT_IP" ]]; then
+                    echo "DNS $domain: A-запись $record не совпадает с ожидаемым $CLIENT_IP"
+                    return 1
+                fi
             done <<< "$records"
         elif [[ -n $records ]]; then
-            die "DNS $domain содержит AAAA; этот IPv4-only стек требует удалить AAAA"
+            echo "DNS $domain содержит AAAA; удалите AAAA для работы по IPv4."
+            return 1
         fi
     done
 }
 
+check_domain_dns() {
+    local key=$1 reason
+    until reason=$(probe_domain_dns "${!key}"); do
+        # Saved hostnames also identify the live certificate and nginx config.
+        if [[ $MODE != install || $NON_INTERACTIVE == 1 || -e $STATE_DIR/settings.conf ]]; then
+            die "$reason"
+        fi
+        warn "$reason"
+        prompt "$key" "Новый домен ${key%_DOMAIN} или Enter для повтора" "${!key}"
+    done
+}
+
 check_dns() {
-    check_domain_dns "$WS_DOMAIN"
-    check_domain_dns "$TCP_DOMAIN"
+    check_domain_dns WS_DOMAIN
+    check_domain_dns TCP_DOMAIN
 }
 
 compose() { docker compose --project-name remna-node --project-directory "$NODE_DIR" --env-file "$NODE_DIR/.env" -f "$NODE_DIR/compose.yaml" "$@"; }
@@ -3990,7 +4032,7 @@ check_tcp() {
     [[ $mapped == "127.0.0.1:$TCP_PORT" ]] || die "ожидалась публикация TCP на 127.0.0.1:$TCP_PORT"
     wait_listener "$TCP_PORT" 3 || die "нет слушателя Xray на $TCP_PORT. Выберите TCP inbound на ноде и примените профиль."
     ok "Xray слушает TCP $TCP_PORT, порт опубликован только на localhost"
-    check_domain_dns "$TCP_DOMAIN"
+    check_domain_dns TCP_DOMAIN
     ok "DNS TCP: $CLIENT_IP, без AAAA"
     python3 -I - "$CLIENT_IP" "$TCP_DOMAIN" "$TCP_PORT" "$NON_INTERACTIVE" "${UI_AMBER}Ссылка vless:// TCP из подписки${UI_RESET}" <<'PY'
 import socket, ssl, struct, sys, uuid
@@ -4434,11 +4476,10 @@ install_node() {
     if [[ $MODE == install ]]; then
         section 'Подготовка и установка'
         PHASE=preflight
+        local initial_ws=$WS_DOMAIN initial_tcp=$TCP_DOMAIN
         prepare_limits
         render_all "$WORK_DIR"
         if ((WS)); then
-            protect_config /etc/nginx/conf.d/remna-node.conf "$WORK_DIR/http.conf"
-            protect_config /etc/nginx/stream-conf.d/remna-node.conf "$WORK_DIR/stream.conf"
             protect_config "/var/www/$NAME/index.html" "$WORK_DIR/index.html"
             protect_config /etc/letsencrypt/renewal-hooks/deploy/remna-nginx "$WORK_DIR/renew-nginx"
         fi
@@ -4462,6 +4503,9 @@ UNIT
         system_dns apply
         if ((WS)); then check_dns; fi
         PHASE=preflight
+        if [[ $WS_DOMAIN != "$initial_ws" || $TCP_DOMAIN != "$initial_tcp" ]]; then
+            stage_nginx_hosts "$WORK_DIR"
+        fi
         prepare_secret
         settings > "$WORK_DIR/settings.conf"
         mv -f "$WORK_DIR/settings.conf" "$STATE_DIR/settings.conf"

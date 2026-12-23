@@ -120,6 +120,8 @@ For example, for `ws.example.com` and `tcp.example.com`:
 - `single` — point both records at **A** (`192.0.2.10`);
 - `dual` — point both records at **B** (`192.0.2.20`).
 
+On a fresh install, the wizard prompts again only for the domain that failed DNS validation. Enter a different name or fix the records and press **Enter** to retry the same name. The wizard keeps your other answers. Non-interactive runs, diagnostics and nodes with saved settings stop on DNS errors without changing domains.
+
 **In both modes** the installer tests the VPS resolvers. The preferred order is `8.8.8.8` → `1.1.1.1`. This does not change client or Xray profile DNS.
 
 <details>
