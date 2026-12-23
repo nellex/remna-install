@@ -6,7 +6,7 @@ umask 077
 
 readonly STATE_DIR=/opt/remna-install
 readonly NODE_DIR=/opt/remnanode
-declare -a PORT_KEYS=(NODE_PORT HTTP_PORT WS_PORT TCP_PORT) SETTING_KEYS=() INBOUNDS=()
+declare -a PORT_KEYS=(NODE_PORT HTTP_PORT WS_PORT TCP_PORT) SETTING_KEYS=() INBOUNDS=() LOCAL_INBOUNDS=()
 # macOS ships Bash 3.2. Defer rejection until main so a streamed --help
 # consumes the whole download instead of closing curl's pipe early.
 if ((BASH_VERSINFO[0] >= 4)); then
@@ -21,7 +21,7 @@ fi
 readonly WS_UPSTREAM=/ws WS_TAG=SHARED-WS TCP_TAG=SHARED-TCP
 readonly LOCAL_CONFIG=/etc/remna-xray LOCAL_OUTBOUNDS=90-outbounds-tail.json
 readonly DNS_PRIMARY=8.8.8.8 DNS_SECONDARY=1.1.1.1
-readonly INBOUND_RULE='Порты профиля: через запятую, например 443/tcp,8443/udp, или none. Нужны уникальные пары порт/протокол (1–65535), без порта API и без 1080 при Psiphon.'
+readonly INBOUND_RULE='Входы: host (сеть VPS), none (только API) или список 443/tcp,8443/udp,local:27020/tcp. Нужны уникальные пары порт/протокол (1–65535), без порта API и без 1080 при Psiphon.'
 readonly NAME_RULE='Имя ноды: от 1 до 31 символа. Начните со строчной латинской буквы, далее допустимы a-z, 0-9 и дефис.'
 readonly PORT_RULE='укажите отдельный свободный TCP-порт 1024–65535 без ведущих нулей. Для Psiphon оставьте 1080 свободным.'
 NODE_IMAGE=remnawave/node@sha256:3d5fde656a36920f53c5c080f2dc821df8318f453803b07c4e5242752a549d69
@@ -38,7 +38,7 @@ NODE_PORT='' HTTP_PORT='' WS_PORT='' TCP_PORT=''
 WS='' INBOUND_PORTS='' NEW_INBOUND_PORTS=''
 SECRET_FILE='' RENDER_DIR='' WORK_DIR='' MODE=install NON_INTERACTIVE=0 PHASE=arguments
 WARP='' PSIPHON='' OPTIMIZE='' ZRAM='' XANMOD='' ONLY='' TUNED=0
-WARP_PROFILE='' WARP_JSON='' SOCKS_GATEWAY=''
+WARP_PROFILE='' WARP_JSON='' SOCKS_GATEWAY='' REPLACE_PSIPHON=0
 APT_READY=0
 FAILED=()
 
@@ -136,8 +136,11 @@ SECRET_KEY и ссылка VLESS видны при вводе. Не включа
 
   --ws                   nginx, WS и TCP/TLS на 443 (по умолчанию)
   --no-ws                RemnaNode без nginx, Certbot, доменов и шаблона WS/TCP
-  --inbound-ports LIST   с --no-ws: 443/tcp,8443/udp или none (только API по умолчанию);
-                         на клиентском IP публикуются те же порты, что в профиле панели
+  --inbound-ports LIST   с --no-ws: none (только API, по умолчанию), host или список:
+                         443/tcp,8443/udp на клиентском IP, local:27020/tcp на 127.0.0.1.
+                         host: Xray открывает порты прямо на VPS по listen профиля!
+                         За Caddy нужен 127.0.0.1, для публичного входа — IP клиентов.
+                         Без listen или с 0.0.0.0/:: вход доступен на всех адресах.
   --name NAME            имя ноды для панели, например node01
   --ip-mode MODE         схема сети: single — один IPv4 на всё, dual — IP A и IP B;
                          в --non-interactive без флага: dual при --client-ip, иначе single
@@ -176,7 +179,9 @@ SECRET_KEY и ссылка VLESS видны при вводе. Не включа
   --warp-profile FILE    вместо регистрации использовать приватный файл формата wgcf
                          (при --render ключ хранится только в закрытом xray-local/)
   --psiphon              приватный SOCKS5, без HTTP и объёмных тестов скорости
-  --psiphon-gateway IP   только --render: внутренний IPv4 шлюза сети RemnaNode
+  --psiphon-gateway IP   только --render: IPv4 шлюза bridge (host использует 127.0.0.1)
+  --replace-psiphon      только --only psiphon: явно заменить даже чужой активный
+                         psiphon-out после проверки локального SOCKS, не меняя WARP
   --optimize             BBR, буферы, очереди, лимиты и ротация журналов
   --limit DL/UL          Мбит/с на внешний IPv4 клиента, например 100/30. По умолчанию выключено.
                          Суммарно по клиентским портам, раздельно по направлениям.
@@ -195,8 +200,9 @@ SECRET_KEY и ссылка VLESS видны при вводе. Не включа
                          --limit status — проверить, --limit off — снять ограничение
                          update: обновить только RemnaNode, rollback: вернуть прошлый образ;
                          смена образа прерывает подключения. Без вопросов: --non-interactive
-                         ports: заменить публикации --no-ws через --inbound-ports LIST;
-                         изменение портов пересоздаёт контейнер и прерывает соединения
+                         ports: --inbound-ports host, none или полный список (только --no-ws);
+                         смена сети или публикаций пересоздаёт ноду и прерывает соединения
+                         psiphon: проверить SOCKS5 и исправить устаревший локальный выход
                          routing: настроить маршруты двух карт для сохранённых IP A и B
                          dns: проверить системный DNS, при поддержке закрепить 8.8.8.8 и 1.1.1.1
                          profile: переход на общий профиль + логи. Пересоздаёт ноду,
@@ -241,6 +247,7 @@ parse_args() {
             --summary|--check|--check-tcp|--profile) set_mode "${1#--}"; shift; continue ;;
             --non-interactive) NON_INTERACTIVE=1; shift; continue ;;
             --configure-routing) ROUTING=1; shift; continue ;;
+            --replace-psiphon) REPLACE_PSIPHON=1; shift; continue ;;
             --ws|--no-ws|--warp|--no-warp|--psiphon|--no-psiphon|--optimize|--no-optimize|--zram|--no-zram|--xanmod|--no-xanmod)
                 option=${1#--}; enabled=1
                 if [[ $option == no-* ]]; then option=${option#no-}; enabled=0; fi
@@ -279,6 +286,7 @@ parse_args() {
         esac
         shift 2
     done
+    [[ $REPLACE_PSIPHON == 0 || $ONLY == psiphon ]] || die '--replace-psiphon требует --only psiphon'
     if [[ -n $NODE_VERSION ]]; then
         [[ $ONLY == update && $NODE_VERSION =~ ^([0-9]+\.[0-9]+\.[0-9]+|sha256:[0-9a-f]{64})$ ]] || die '--node-version: нужен тег X.Y.Z или digest sha256 с --only update'
     fi
@@ -333,7 +341,8 @@ parse_args() {
     if [[ $MODE == render ]]; then
         [[ $XANMOD != 1 && $ZRAM != 1 && -z $SECRET_FILE ]] || die '--render не запускает системные этапы и не принимает SECRET_KEY'
         [[ $WARP != 1 || -n $WARP_PROFILE ]] || die 'для --render нужен --warp-profile FILE'
-        [[ $PSIPHON != 1 || -n $SOCKS_GATEWAY ]] || die 'для --render нужен --psiphon-gateway IP'
+        if [[ $INBOUND_PORTS == host && $PSIPHON == 1 ]]; then SOCKS_GATEWAY=${SOCKS_GATEWAY:-127.0.0.1}; fi
+        [[ $PSIPHON != 1 || -n $SOCKS_GATEWAY ]] || die 'для --render с Docker bridge нужен --psiphon-gateway IP'
         [[ $PSIPHON != 0 || -z $SOCKS_GATEWAY ]] || die '--no-psiphon несовместим с --psiphon-gateway'
         TUNED=${OPTIMIZE:-0}
     fi
@@ -539,7 +548,7 @@ valid_node_name() {
 
 port_selected() {
     local key binding
-    for binding in "${INBOUNDS[@]}"; do
+    for binding in "${INBOUNDS[@]}" "${LOCAL_INBOUNDS[@]}"; do
         if [[ ${binding%/*} == "$1" ]]; then return 0; fi
     done
     for key in "${PORT_KEYS[@]}"; do
@@ -563,18 +572,21 @@ validate_ports() {
 }
 
 parse_inbounds() {
-    local binding port
+    local item binding port
+    local -a items
     local -A seen=()
-    INBOUNDS=()
-    [[ $INBOUND_PORTS != none ]] || return 0
+    INBOUNDS=() LOCAL_INBOUNDS=()
+    [[ $INBOUND_PORTS != none && $INBOUND_PORTS != host ]] || return 0
     [[ -n $INBOUND_PORTS && $INBOUND_PORTS != *, && $INBOUND_PORTS != *$'\n'* ]] || return 1
-    IFS=, read -r -a INBOUNDS <<< "$INBOUND_PORTS"
-    for binding in "${INBOUNDS[@]}"; do
+    IFS=, read -r -a items <<< "$INBOUND_PORTS"
+    for item in "${items[@]}"; do
+        binding=${item#local:}
         [[ $binding =~ ^([1-9][0-9]{0,4})/(tcp|udp)$ ]] || return 1
         port=${BASH_REMATCH[1]}
         ((port <= 65535)) && [[ $port != "$NODE_PORT" && -z ${seen[$binding]+x} ]] || return 1
         [[ $port != 1080 || ( $PSIPHON != 1 && -z $SOCKS_GATEWAY ) ]] || return 1
         seen[$binding]=1
+        if [[ $binding == "$item" ]]; then INBOUNDS+=("$binding"); else LOCAL_INBOUNDS+=("$binding"); fi
     done
 }
 
@@ -995,7 +1007,8 @@ collect_settings() {
             printf '    %s\n' 'Домены WS и TCP должны указывать на клиентский IPv4, без AAAA.' \
                 "Оба домена попадут в публичные журналы сертификатов Let's Encrypt."
         else
-            log 'Без nginx. Входы и TLS задаёт профиль. Укажите только клиентские порты.'
+            log 'Без nginx. Для Caddy: local:27020/tcp или host. В host порты открывает профиль на самой VPS!'
+            log 'В host укажите listen=127.0.0.1 за прокси или клиентский IPv4 для публичного входа. Без listen — все адреса.'
         fi
     fi
     if [[ -z $NETWORK_MODE ]] && ((NON_INTERACTIVE == 0)); then
@@ -1080,7 +1093,7 @@ collect_settings() {
     if (( ! WS )); then
         if [[ -z $INBOUND_PORTS ]]; then
             while :; do
-                prompt INBOUND_PORTS 'Порты Xray (443/tcp,8443/udp; none — только API)' none
+                prompt INBOUND_PORTS 'Порты Xray (host, список 443/tcp,local:27020/tcp или none — только API)' none
                 parse_inbounds && break
                 warn "$INBOUND_RULE"
             done
@@ -1096,9 +1109,6 @@ collect_settings() {
 }
 
 validate_settings() {
-    if [[ -n $LIMIT && $LIMIT != status && $LIMIT != off && $WS == 0 && $INBOUND_PORTS == none ]]; then
-        die 'Нет клиентских портов для шейпера. Сначала опубликуйте их через --only ports.'
-    fi
     valid_node_name "$NAME" || die "$NAME_RULE"
     if ! valid_node_ip "$MGMT_IP" || ! valid_node_ip "$CLIENT_IP"; then die 'некорректный IPv4 сервера'; fi
     CLIENT_IFACE=${CLIENT_IFACE:-$IFACE}
@@ -1116,6 +1126,9 @@ validate_settings() {
     [[ $IFACE =~ $iface_pattern && $CLIENT_IFACE =~ $iface_pattern ]] || die 'некорректное имя интерфейса'
     if (( ! WS )); then
         parse_inbounds || die "$INBOUND_RULE"
+        if [[ -n $LIMIT && $LIMIT != status && $LIMIT != off && ${#INBOUNDS[@]} == 0 ]]; then
+            die 'Шейпер без nginx требует списка публичных портов Docker bridge.'
+        fi
         validate_ports NODE_PORT
         return 0
     fi
@@ -1233,11 +1246,30 @@ container_ports() {
     if ((WS)); then
         ports+=",$WS_PORT,$TCP_PORT"
     else
-        for binding in "${INBOUNDS[@]}"; do
+        for binding in "${INBOUNDS[@]}" "${LOCAL_INBOUNDS[@]}"; do
             [[ ,$ports, == *,"${binding%/*}",* ]] || ports+=",${binding%/*}"
         done
     fi
     printf '%s\n' "$ports"
+}
+
+# RemnaNode calls HTTPS listen(NODE_PORT) with no host. In host networking
+# Docker cannot pin this socket to A. Restrict only this HTTPS listener, not
+# RemnaNode's internal Unix sockets or the listeners managed by Xray.
+render_api_bind() {
+    cat <<'JS'
+'use strict';
+const { Server } = require('node:https');
+const { REMNA_API_IP: address, NODE_PORT: port } = process.env;
+if (!require('node:net').isIPv4(address)) throw new Error('Missing API IPv4');
+const listen = Server.prototype.listen;
+Server.prototype.listen = function (options, ...args) {
+    if (Number(options?.port ?? options) !== Number(port)) return listen.call(this, options, ...args);
+    const callback = typeof args.at(-1) === 'function' ? args.pop() : undefined;
+    const bound = typeof options === 'object' ? {...options, host: address} : {port: Number(port), host: address};
+    return listen.call(this, bound, callback);
+};
+JS
 }
 
 render_compose() {
@@ -1254,11 +1286,14 @@ render_compose() {
     if ((TUNED)); then
         limits="    ulimits:
       nofile: {soft: 262144, hard: 262144}
-    sysctls:
+"
+        if [[ $INBOUND_PORTS != host ]]; then
+            limits+="    sysctls:
       net.ipv4.ip_local_reserved_ports: \"$(container_ports)\"
       net.ipv4.udp_rmem_min: \"16384\"
       net.ipv4.udp_wmem_min: \"16384\"
 "
+        fi
     fi
     cat <<EOF
 services:
@@ -1269,23 +1304,37 @@ services:
     environment:
 ${confdir}      NODE_PORT: "$NODE_PORT"
       SECRET_KEY: "\${SECRET_KEY:?Use the SECRET_KEY supplied by your Remnawave panel}"
-    ports:
-      - "$MGMT_IP:$NODE_PORT:$NODE_PORT/tcp"
 EOF
-    if ((WS)); then
-        printf '      - "127.0.0.1:%s:%s/tcp"\n' "$WS_PORT" "$WS_PORT" "$TCP_PORT" "$TCP_PORT"
+    if [[ $INBOUND_PORTS == host ]]; then
+        cat <<EOF
+      REMNA_API_IP: "$MGMT_IP"
+      REMNA_CLIENT_IP: "$CLIENT_IP"
+      NODE_OPTIONS: "--max-http-header-size=65536 --require=$LOCAL_CONFIG/bind-api.cjs"
+${mount}    network_mode: host
+EOF
     else
-        for binding in "${INBOUNDS[@]}"; do
-            printf '      - "%s:%s:%s"\n' "$CLIENT_IP" "${binding%/*}" "$binding"
-        done
+        printf '    ports:\n      - "%s:%s:%s/tcp"\n' "$MGMT_IP" "$NODE_PORT" "$NODE_PORT"
+        if ((WS)); then
+            printf '      - "127.0.0.1:%s:%s/tcp"\n' "$WS_PORT" "$WS_PORT" "$TCP_PORT" "$TCP_PORT"
+        else
+            for binding in "${INBOUNDS[@]}"; do
+                printf '      - "%s:%s:%s"\n' "$CLIENT_IP" "${binding%/*}" "$binding"
+            done
+            for binding in "${LOCAL_INBOUNDS[@]}"; do
+                printf '      - "127.0.0.1:%s:%s"\n' "${binding%/*}" "$binding"
+            done
+        fi
+        printf '%s    networks: [egress]\n' "$mount"
     fi
     cat <<EOF
-${mount}    networks: [egress]
 ${limits}    logging:
       driver: local
       options:
         max-size: "10m"
         max-file: "3"
+EOF
+    [[ $INBOUND_PORTS != host ]] || return 0
+    cat <<EOF
 networks:
   egress:
     driver: bridge
@@ -1344,7 +1393,7 @@ SH
 # the loopback hop from nginx to Xray. Use a separate map per direction.
 shaper_scope() {
     local ports=443/tcp
-    if ((!WS)); then ports=$INBOUND_PORTS; fi
+    if ((!WS)); then local IFS=,; ports=${INBOUNDS[*]}; fi
     printf '%s %s %s' "$CLIENT_IFACE" "$CLIENT_IP" "$ports"
 }
 
@@ -1779,8 +1828,11 @@ Mux (WebSocket, Xray JSON):
 EOF
     else
         printf 'Режим: RemnaNode без nginx. Входы и TLS настраиваются профилем панели.\n'
-        if ((${#INBOUNDS[@]})); then
+        if [[ $INBOUND_PORTS == host ]]; then
+            printf 'Docker host: Xray слушает на самой VPS. За Caddy: listen=127.0.0.1; публично: listen=%s (env:REMNA_CLIENT_IP). Без listen вход открыт на всех IP!\n' "$CLIENT_IP"
+        elif ((${#INBOUNDS[@]} + ${#LOCAL_INBOUNDS[@]})); then
             printf 'Клиентский IP: %s | Публикации Xray: %s\n' "$CLIENT_IP" "$INBOUND_PORTS"
+            if ((${#LOCAL_INBOUNDS[@]})); then printf 'local: только на 127.0.0.1 хоста; в контейнере listen=0.0.0.0.\n'; fi
         else
             printf 'Опубликован только API. Клиентских портов нет.\n'
         fi
@@ -1866,8 +1918,13 @@ show_summary() {
         summary_row 'WS Path' "$WS_PATH" "$UI_AMBER"
         summary_row 'TCP/TLS' "$TCP_DOMAIN" "$UI_BOLD"
         summary_row 'localhost' "HTTP $HTTP_PORT · WS $WS_PORT · TCP $TCP_PORT"
-    elif ((${#INBOUNDS[@]})); then
+    elif [[ $INBOUND_PORTS == host ]]; then
+        summary_row 'Xray' 'host · listen из профиля' "$UI_AMBER"
+        summary_row 'За Caddy' 'listen=127.0.0.1'
+        summary_row 'Публично' "listen=$CLIENT_IP"
+    elif ((${#INBOUNDS[@]} + ${#LOCAL_INBOUNDS[@]})); then
         summary_row 'Xray' "$INBOUND_PORTS" "$UI_AMBER"
+        if ((${#LOCAL_INBOUNDS[@]})); then summary_row 'local:' 'только 127.0.0.1'; fi
     else
         summary_row 'Клиенты' 'нет, только API' "$UI_AMBER"
     fi
@@ -1959,6 +2016,7 @@ render_all() {
     if [[ $MODE == render ]]; then
         render_compose > "$target/compose.yaml"
         mkdir -p "$target/xray-local"
+        if [[ $INBOUND_PORTS == host ]]; then render_api_bind > "$target/xray-local/bind-api.cjs"; fi
         render_local_outbounds > "$target/xray-local/$LOCAL_OUTBOUNDS"
         render_summary > "$target/panel-summary.md"
         settings > "$target/settings.conf"
@@ -1993,14 +2051,23 @@ HOOK
 }
 
 check_free_inbounds() {
-    local binding flag sockets
-    for binding in "${INBOUNDS[@]}"; do
-        [[ ,${1:-}, != *,"$binding",* ]] || continue
+    local item binding flag sockets address
+    local -a items
+    [[ $INBOUND_PORTS != host && $INBOUND_PORTS != none ]] || return 0
+    IFS=, read -r -a items <<< "$INBOUND_PORTS"
+    for item in "${items[@]}"; do
+        [[ ,${1:-}, != *,"$item",* ]] || continue
+        address=$CLIENT_IP
+        binding=${item#local:}
+        if [[ $item != "$binding" ]]; then
+            [[ $ONLY != second-ip ]] || continue
+            address=127.0.0.1
+        fi
         flag=-ltn
         if [[ $binding == */udp ]]; then flag=-lun; fi
         sockets=$(ss -H "$flag" "sport = :${binding%/*}")
-        if awk -v ip="$CLIENT_IP" '{addr=$4; sub(/:[0-9]+$/, "", addr); if (addr==ip || addr=="*" || addr=="0.0.0.0" || addr=="[::]") busy=1} END {exit !busy}' <<< "$sockets"; then
-            die "порт $binding на $CLIENT_IP уже занят"
+        if awk -v ip="$address" '{addr=$4; sub(/:[0-9]+$/, "", addr); if (addr==ip || addr=="*" || addr=="0.0.0.0" || addr=="[::]") busy=1} END {exit !busy}' <<< "$sockets"; then
+            die "порт $binding на $address уже занят"
         fi
     done
 }
@@ -2022,7 +2089,7 @@ check_clean_server() {
     if ((WS)); then
         occupied=$(ss -H -ltn "( sport = :80 or sport = :443 or sport = :$NODE_PORT or sport = :$HTTP_PORT or sport = :$WS_PORT or sport = :$TCP_PORT )")
     else
-        if ip link show remna-node0 >/dev/null 2>&1; then die 'интерфейс remna-node0 уже занят'; fi
+        if [[ $INBOUND_PORTS != host ]] && ip link show remna-node0 >/dev/null 2>&1; then die 'интерфейс remna-node0 уже занят'; fi
         check_free_inbounds
         occupied=$(ss -H -ltn "sport = :$NODE_PORT")
     fi
@@ -2450,7 +2517,7 @@ warp_outbound() {
     if [[ $peer != *:* || ! $port =~ ^[1-9][0-9]{0,4}$ ]] || ((port > 65535)); then die 'некорректный порт WARP'; fi
     if [[ $host =~ ^[0-9.]+$ ]]; then valid_ipv4 "$host" || die 'некорректный IPv4 WARP'
     else valid_domain "$host" || die 'ожидается домен WARP или IPv4'; fi
-    # The egress bridge has only IPv4. Restrict peer DNS, not the inner tunnel.
+    # Restrict peer DNS to the IPv4 egress, not the inner tunnel.
     cat <<EOF
 {"tag": "warp-out", "protocol": "wireguard",
     "streamSettings": {"sockopt": {"domainStrategy": "ForceIPv4"}},
@@ -2475,7 +2542,7 @@ wait_listener() {
     timeout "$2" nsenter -t "$pid" -n bash -c 'until [[ -n $(ss -H -ltn "sport = :$1") ]]; do sleep 0.25; done' _ "$1"
 }
 
-# Probe from the actual bridge namespace, with no inherited proxy or bypass rules.
+# Probe from the node network namespace, with no inherited proxy or bypass rules.
 socks_fetch() {
     local pid
     pid=$(node_pid) || return 1
@@ -2483,14 +2550,17 @@ socks_fetch() {
 }
 
 verify_warp() (
-    local cid='' port probe=$WORK_DIR/warp-probe.json trace rc udp
+    local cid='' port probe=$WORK_DIR/warp-probe.json trace rc udp network=container:remnanode
+    if [[ $INBOUND_PORTS == host ]]; then network=host; fi
     local -a attempts=('')
     # Cloudflare's documented WireGuard fallback ports. Never rewrite a supplied profile.
     if [[ -z $WARP_PROFILE && -n ${2:-} ]] && grep -Eq '^Endpoint[[:space:]]*=.*:2408[[:space:]]*$' "$2"; then
         attempts+=(500 1701 4500)
     fi
     port=$(shuf -i 32768-60999 -n 1)
-    while port_selected "$port"; do ((port+=1)); done
+    while port_selected "$port" || [[ -n $(ss -H -ltn "sport = :$port") ]]; do
+        port=$(shuf -i 32768-60999 -n 1)
+    done
     trap 'if [[ -n $cid ]]; then docker rm -f "$cid" >/dev/null; fi' EXIT
     for udp in "${attempts[@]}"; do
         if [[ -n $udp ]]; then
@@ -2503,7 +2573,7 @@ verify_warp() (
  "outbounds":[$(<"$1")]}
 EOF
         # The disposable Xray shares only the node's network, never its credentials.
-        cid=$(docker run --rm -d --pull never --network container:remnanode --cap-drop ALL --read-only --log-driver none \
+        cid=$(docker run --rm -d --pull never --network "$network" --cap-drop ALL --read-only --log-driver none \
             --mount "type=bind,src=$probe,dst=/probe.json,readonly" --entrypoint /usr/bin/timeout \
             "$NODE_IMAGE" 45 /usr/local/bin/xray run -c /probe.json)
         wait_listener "$port" 8 || die 'не запустилась изолированная проверка WARP'
@@ -2554,12 +2624,17 @@ install_warp() {
 }
 
 validate_gateway() {
+    if [[ $INBOUND_PORTS == host ]]; then
+        [[ $1 == 127.0.0.1 ]] || die 'в сети host Psiphon должен слушать только 127.0.0.1'
+        return
+    fi
     valid_ipv4 "$1" && [[ $1 =~ ^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.) && $1 != "$MGMT_IP" && $1 != "$CLIENT_IP" ]] ||
         die 'SOCKS5 разрешён только на частном IPv4 шлюза Docker, не на IP A/B'
 }
 
 node_gateway() {
     local gw dev
+    if [[ $INBOUND_PORTS == host ]]; then printf '%s\n' 127.0.0.1; return; fi
     gw=$(docker inspect -f "{{(index .NetworkSettings.Networks \"${NAME}_exit\").Gateway}}" remnanode)
     validate_gateway "$gw"
     read -r dev _ <<< "$(address_info "$gw")"
@@ -2576,6 +2651,7 @@ verify_psiphon() {
         die 'ожидался только приватный слушатель Psiphon на порту 1080'
     observed=$(socks_fetch "$gateway:1080" https://checkip.amazonaws.com)
     valid_ipv4 "$observed" && [[ $observed != "$MGMT_IP" && $observed != "$CLIENT_IP" ]] || die 'не подтверждён выход Psiphon'
+    if [[ $MODE != check ]]; then : > "$WORK_DIR/psiphon.verified"; fi
     ok "Psiphon: SOCKS5 $gateway:1080 проверен из сети ноды"
 }
 
@@ -2592,7 +2668,8 @@ install_psiphon() {
             die 'таблица маршрутизации или приоритет 5101 уже заняты'
         [[ -z $(ss -H -ltn 'sport = :1080') ]] || die 'порт 1080 уже занят'
     fi
-    if [[ -e $marker && -s $file && -x /usr/local/sbin/vps-psiphon-run && -f /etc/systemd/system/vps-psiphon-watchdog.timer ]]; then
+    [[ ! -L $marker && ! -L $file ]] || die 'Недопустимая символическая ссылка в настройках Psiphon.'
+    if [[ -f $marker && -s $file && -x /usr/local/sbin/vps-psiphon-run && -f /etc/systemd/system/vps-psiphon-watchdog.timer ]]; then
         if ! grep -Fxq 'SOCKS_PORT=1080' "$file" || ! grep -Fxq 'PUBLISH_HTTP=0' "$file"; then
             die 'Изменены порты Psiphon. Ожидались SOCKS_PORT=1080 и PUBLISH_HTTP=0. Настройки не заменены.'
         fi
@@ -2600,18 +2677,20 @@ install_psiphon() {
             if [[ -z $SOCKS_GATEWAY ]] || ! grep -Fxq "BIND=$SOCKS_GATEWAY" "$file"; then
                 die 'Привязка Psiphon изменена вручную, проверьте BIND в /etc/default/vps-psiphon.'
             fi
-            # Keep region, pool, watchdog and image settings when Docker moves its bridge.
+            # Keep region, pool, watchdog and image settings across network changes.
+            install -m 600 "$file" "$WORK_DIR/previous.psiphon"
             install -m 600 "$file" "$STATE_DIR/psiphon.previous"
             sed -i "s/^BIND=.*/BIND=$gateway/" "$file"
             systemctl restart vps-psiphon.service
         fi
         systemctl enable --now vps-psiphon.service vps-psiphon-watchdog.timer
-        timeout 30 bash -c 'until [[ -n $(ss -H -ltn "sport = :1080") ]]; do sleep 1; done' || die 'Psiphon не открыл SOCKS5'
+        timeout 30 bash -c 'until ss -H -ltn "sport = :1080" | awk "{print \$4}" | grep -Fxq "$1:1080"; do sleep 1; done' _ "$gateway" || die 'Psiphon не открыл SOCKS5 на ожидаемом адресе'
     else
+        [[ $ONLY != ports && -z $SOCKS_GATEWAY ]] || die 'Не найден управляемый Psiphon. Восстановите службу перед сменой сети.'
         download_checked https://raw.githubusercontent.com/Chara-Freedom/vps-psiphon/v1.9/psiphon_install.sh \
             e780c9a2e70950c8ee656a554555134fdee3ce399f15b7a27eff329d786f4c3e "$WORK_DIR/psiphon.sh"
         : > "$marker"
-        # Upstream also creates a source-specific TUN. Only SOCKS is used by bridge Xray.
+        # Upstream also creates a source-specific TUN. Xray uses only SOCKS.
         (umask 022; env -i HOME=/root PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
             bash "$WORK_DIR/psiphon.sh" --image "$image" --bind "$gateway" --socks-port 1080 --no-http --bulk-test-mb 0)
     fi
@@ -2636,18 +2715,67 @@ load_components() {
     if [[ -e $STATE_DIR/limits.enabled ]]; then TUNED=1; fi
 }
 
+# Verify the owning process as well as the address. In host mode a port
+# opened by some other service must never count as a healthy RemnaNode.
+verify_host_api() {
+    local owner listeners
+    [[ $(docker inspect -f '{{.HostConfig.NetworkMode}}' remnanode) == host ]] || die 'Ожидалась сеть Docker host.'
+    owner=$(docker top remnanode -eo pid,comm | awk '$2=="rw-node" || $2=="node" {print $1}')
+    listeners=$(ss -H -ltnp "sport = :$NODE_PORT")
+    awk -v addr="$MGMT_IP:$NODE_PORT" -v owners="$owner" '
+        BEGIN {n=split(owners, pids)}
+        {for (i=1; i<=n; i++) if (index($0, "pid=" pids[i] ",")) { if ($4 != addr) bad=1; else found=1 }}
+        END {exit (!found || bad)}' <<< "$listeners" || die 'API RemnaNode должен слушать только IP A. Проверьте порт и версию ноды.'
+}
+
+# Inspect the Xray control plane inside the container: lsi also contains
+# client data. Never pipe the full response or the API socket to the host.
+check_host_inbounds() {
+    docker exec -i -e PATH=/command:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin remnanode \
+        /command/with-contenv node - "$CLIENT_IP" "$NODE_PORT" <<'JS' ||
+const { spawnSync } = require('node:child_process');
+const [client, api] = process.argv.slice(2);
+const socket = process.env.XTLS_API_SOCKET_PATH;
+if (!socket) process.exit(1);
+const result = spawnSync('xray', ['api','lsi',`--server=unix-abstract:${socket}`,'--timeout=5'],
+    {encoding:'utf8', timeout:7000, maxBuffer:64*1024*1024, stdio:['ignore','pipe','ignore']});
+if (result.status !== 0) process.exit(1);
+let data;
+try { data = JSON.parse(result.stdout); } catch { process.exit(1); }
+for (const {receiverSettings: receiver} of data.inbounds ?? []) {
+    if (!receiver) process.exit(1);
+    if (receiver.portList == null) continue; // Unix socket or TUN
+    const ports = String(receiver.portList);
+    if (!/^\d+(-\d+)?(,\d+(-\d+)?)*$/.test(ports)) process.exit(1);
+    if (!['127.0.0.1','::1','[::1]','localhost',client].includes(receiver.listen)) {
+        console.error(`Xray ${ports}: небезопасный listen. За Caddy укажите 127.0.0.1, для публичного входа — ${client}.`);
+        process.exit(1);
+    }
+    for (const range of ports.split(',')) {
+        const [first, last=first] = range.split('-').map(Number);
+        if (first <= Number(api) && Number(api) <= last) process.exit(1);
+    }
+    console.log(`Xray: ${receiver.listen} · ${ports}`);
+}
+JS
+        die 'Не подтверждены входы для сети host. Проверьте listen и порты профиля. Для wildcard за Caddy используйте local:ПОРТ/tcp в bridge.'
+}
+
 verify_publications() {
+    if [[ $INBOUND_PORTS == host ]]; then verify_host_api; return; fi
     # Inspect actual bindings, not just the requested Compose configuration.
     docker inspect -f '{{json .NetworkSettings.Ports}}' remnanode | python3 -I -c '
 import json, sys
 api_ip, api_port, client_ip, *bindings = sys.argv[1:]
 expected = {api_port+"/tcp": [{"HostIp": api_ip, "HostPort": api_port}]}
-for binding in bindings:
-    expected[binding] = [{"HostIp": client_ip, "HostPort": binding.split("/")[0]}]
+for item in bindings:
+    local = item.startswith("local:")
+    binding = item[6:] if local else item
+    expected[binding] = [{"HostIp": "127.0.0.1" if local else client_ip, "HostPort": binding.split("/")[0]}]
 actual = {k: v for k, v in json.load(sys.stdin).items() if v}
 if actual != expected:
     sys.exit("Публикации контейнера не совпали с настройками. Проверьте docker port remnanode.")
-' "$MGMT_IP" "$NODE_PORT" "$CLIENT_IP" "${INBOUNDS[@]}"
+' "$MGMT_IP" "$NODE_PORT" "$CLIENT_IP" "${INBOUNDS[@]}" "${LOCAL_INBOUNDS[@]/#/local:}"
 }
 
 verify_install() {
@@ -2679,8 +2807,17 @@ verify_install() {
     wait_listener "$NODE_PORT" 30 ||
         die 'API RemnaNode не открыл порт в течение 30 секунд; проверьте SECRET_KEY и docker logs remnanode'
     # This checks the container network, not the host's default route.
-    observed=$(docker exec remnanode sh -c 'wget -q -T 10 -O - https://checkip.amazonaws.com')
+    observed=$(docker exec remnanode sh -c 'wget -4 -q -T 10 -O - https://checkip.amazonaws.com')
     [[ $observed == "$MGMT_IP" ]] || die "egress контейнера: $observed; ожидался $MGMT_IP"
+    if [[ $INBOUND_PORTS == host ]]; then
+        local live
+        live=$(docker exec remnanode /command/s6-svstat -o up,exitcode,signum /run/service/xray)
+        case $live in
+            'true '*) check_host_inbounds ;;
+            'false 0 -1'|'false -1 -1') warn 'Xray ждёт профиль. До назначения проверьте listen всех входов.' ;;
+            *) die 'Xray не запустился в сети host. Проверьте привязки и занятые порты.' ;;
+        esac
+    fi
     if ((WS)); then
         curl -q --noproxy '*' --fail --silent --show-error --max-time 10 \
             --resolve "$WS_DOMAIN:443:$CLIENT_IP" "https://$WS_DOMAIN/" > "$WORK_DIR/site-response.html"
@@ -2731,9 +2868,13 @@ sync_local_outbounds() (
 # RemnaNode may start Xray before the tail file exists. Reconcile even when
 # the file is unchanged: a previous run may have only published it to disk.
 reconcile_outbounds() {
-    local action=$1 state
+    local action=$1 state repair=off
     [[ -n $WARP_JSON || -n $SOCKS_GATEWAY ]] || return 0
     if [[ $action == apply ]]; then
+        if [[ -n $SOCKS_GATEWAY && -f $WORK_DIR/psiphon.verified && -f $STATE_DIR/psiphon.managed ]]; then
+            repair=local
+            if ((REPLACE_PSIPHON)); then repair=replace; fi
+        fi
         state=$(docker exec remnanode /command/s6-svstat -o up,exitcode,signum /run/service/xray)
         case $state in
             'true '*) ;;
@@ -2748,10 +2889,10 @@ reconcile_outbounds() {
     # Keep the API socket, lso response and WireGuard keys inside the container.
     # The pinned Xray rejects routes to a missing tag during rmo -> ado, never DIRECT.
     docker exec -i -e PATH=/command:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin remnanode \
-        /command/with-contenv node - "$action" "$LOCAL_CONFIG/$LOCAL_OUTBOUNDS" <<'JS' ||
+        /command/with-contenv node - "$action" "$LOCAL_CONFIG/$LOCAL_OUTBOUNDS" "$repair" <<'JS' ||
 const { spawnSync } = require('node:child_process');
 const { readFileSync } = require('node:fs');
-const [action, file] = process.argv.slice(2);
+const [action, file, repair] = process.argv.slice(2);
 const socket = process.env.XTLS_API_SOCKET_PATH;
 if (!socket) process.exit(1);
 
@@ -2777,10 +2918,23 @@ function list() {
 function update(command, outbound) {
     return api(command, ['stdin:'], JSON.stringify({outbounds: [outbound]})).status === 0;
 }
+function socksServer(active) {
+    if (active?._TypedMessage_ !== 'xray.proxy.socks.ClientConfig') return;
+    const server = active.server;
+    if (!Array.isArray(server)) return server;
+    if (server.length === 1) return server[0];
+}
+function localSocks(active) {
+    const server = socksServer(active);
+    if (!server || server.user || server.port !== 1080) return false;
+    const ip = server.address;
+    return ip === 'localhost' || ip === '127.0.0.1' || (require('node:net').isIPv4(ip) &&
+        /^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.)/.test(ip));
+}
 function matches({tag, settings}, active) {
     if (tag === 'psiphon-out') {
-        return active?._TypedMessage_ === 'xray.proxy.socks.ClientConfig' &&
-            active.server?.address === settings.address && active.server.port === settings.port;
+        const server = socksServer(active);
+        return server?.address === settings.address && server.port === settings.port && !server.user;
     }
     // Xray returns WireGuard keys in hex, wgcf supplies base64.
     const hex = key => Buffer.from(key, 'base64').toString('hex');
@@ -2801,13 +2955,18 @@ for (const outbound of wanted) {
     const {tag, protocol} = outbound;
     if (!(tag === 'warp-out' && protocol === 'wireguard' || tag === 'psiphon-out' && protocol === 'socks')) process.exit(1);
     if (action !== 'apply') continue;
-    // Never evict a real handler or open a second tunnel with the same key.
-    if (live.has(tag) && live.get(tag)?._TypedMessage_ !== 'xray.proxy.blackhole.Config') continue;
+    const active = live.get(tag);
+    if (matches(outbound, active)) continue;
+    if (live.has(tag) && active?._TypedMessage_ !== 'xray.proxy.blackhole.Config') {
+        // Never evict WireGuard. Only repair a verified local SOCKS endpoint
+        // or an explicitly selected conflict; do not print handler secrets.
+        if (tag !== 'psiphon-out' || !(repair === 'replace' || (repair === 'local' && localSocks(active)))) continue;
+        console.log('Xray: заменяю устаревший psiphon-out проверенным локальным SOCKS5.');
+    }
     changed = true;
-    // On timeout the removal may already have succeeded. Recheck before adding.
+    // A timeout does not imply failure. Do not overwrite a concurrent handler.
     if (live.has(tag) && !update('rmo', {tag}) && list().has(tag)) continue;
-    if (!update('ado', outbound)) {
-        // If another process already installed this tag, ado cannot overwrite it.
+    if (!update('ado', outbound) && !list().has(tag)) {
         if (!update('ado', {tag, protocol: 'blackhole'})) console.error(`${tag}: проверяю состояние после ошибки загрузки.`);
     }
 }
@@ -2818,9 +2977,13 @@ for (const outbound of wanted) {
     if (matches(outbound, active)) {
         console.log(`Xray: ${tag} → ${protocol} (активен)`);
     } else {
-        const hint = !active || active._TypedMessage_ === 'xray.proxy.blackhole.Config'
-            ? `Повторите --only ${tag.split('-')[0]}.`
-            : 'Другой действующий выход не заменён. Сверьте настройки и перезапустите Xray из панели.';
+        let hint = `Повторите --only ${tag.split('-')[0]}.`;
+        if (active && active._TypedMessage_ !== 'xray.proxy.blackhole.Config') {
+            if (tag === 'psiphon-out') {
+                hint = localSocks(active) ? 'Устаревший адрес SOCKS. Выполните --only psiphon.' :
+                    'Конфликт обработчика. Если тег предназначен для локального SOCKS, выполните --only psiphon --replace-psiphon.';
+            } else hint = 'Другой действующий выход не заменён. Сверьте настройки и перезапустите Xray из панели.';
+        }
         console.error(`Xray: ${tag} не соответствует локальной конфигурации. ${hint}`);
         process.exitCode = 1;
     }
@@ -3148,6 +3311,13 @@ deploy_node() (
         install -d -m 700 "$NODE_DIR/xray-local"
         prepare_node_logs
     fi
+    if [[ $INBOUND_PORTS == host ]]; then
+        render_api_bind > "$WORK_DIR/bind-api.cjs"
+        protect_config "$NODE_DIR/xray-local/bind-api.cjs" "$WORK_DIR/bind-api.cjs"
+        if [[ ! -e $NODE_DIR/xray-local/bind-api.cjs ]]; then
+            install -m 600 "$WORK_DIR/bind-api.cjs" "$NODE_DIR/xray-local/bind-api.cjs"
+        fi
+    fi
     if [[ -s $file ]] && ! cmp -s "$file" "$candidate"; then
         install -m 600 "$file" "$WORK_DIR/previous.yaml"
         install -m 600 "$file" "$STATE_DIR/compose.previous.yaml"
@@ -3162,6 +3332,7 @@ deploy_node() (
     if ! cmp -s "$file" "$candidate"; then install -m 600 "$candidate" "$file"; fi
     compose up -d --no-deps --wait --wait-timeout 30 remnanode
     wait_listener "$NODE_PORT" 30 || die 'API RemnaNode не открыл порт. Проверьте SECRET_KEY и docker logs remnanode.'
+    if [[ $INBOUND_PORTS == host ]]; then verify_host_api; fi
     check_node_logs
     check_local_mount
     if [[ $ONLY == profile ]]; then save_panel; fi
@@ -3213,6 +3384,12 @@ verify_node_image() {
     ok "RemnaNode: $NODE_IMAGE"
 }
 
+wait_xray() {
+    timeout 65 docker exec remnanode sh -ec '
+        until [ "$(/command/s6-svstat -o up /run/service/xray)" = true ]; do sleep 1; done
+    ' || die 'Xray не вернулся после пересоздания RemnaNode.'
+}
+
 # A node can be waiting for its first panel profile. If Xray was running,
 # accepting API connections alone is not a successful update.
 verify_updated_node() {
@@ -3226,11 +3403,7 @@ verify_updated_node() {
         verify_publications
     fi
     verify_profile "$STATE_DIR/xray-profile.json"
-    if ((had_xray)); then
-        timeout 65 docker exec remnanode sh -ec '
-            until [ "$(/command/s6-svstat -o up /run/service/xray)" = true ]; do sleep 1; done
-        ' || die 'Xray не вернулся после смены образа.'
-    fi
+    if ((had_xray)); then wait_xray; fi
     local live
     live=$(docker exec remnanode /command/s6-svstat -o up /run/service/xray)
     if [[ $live != true ]]; then
@@ -3242,6 +3415,8 @@ verify_updated_node() {
     if ((WS)); then
         if ! wait_listener "$WS_PORT" 10 || ! wait_listener "$TCP_PORT" 10; then die 'Xray не восстановил порты WS/TCP.'; fi
         check_ws_upgrade
+    elif [[ $INBOUND_PORTS == host ]]; then
+        check_host_inbounds
     else
         check_inbound_listeners
     fi
@@ -4148,9 +4323,9 @@ PY
 
 check_inbound_listeners() {
     local binding sockets flag pid
-    ((${#INBOUNDS[@]})) || return 0
+    ((${#INBOUNDS[@]} + ${#LOCAL_INBOUNDS[@]})) || return 0
     pid=$(node_pid)
-    for binding in "${INBOUNDS[@]}"; do
+    for binding in "${INBOUNDS[@]}" "${LOCAL_INBOUNDS[@]}"; do
         flag=-ltn
         if [[ $binding == */udp ]]; then flag=-lun; fi
         sockets=$(nsenter -t "$pid" -n ss -H "$flag" "sport = :${binding%/*}")
@@ -4176,11 +4351,11 @@ check_node() {
     local state xray_up=1
     verify_node_image
     system_dns check
-    if (( ! WS && ${#INBOUNDS[@]} == 0 )); then
+    if [[ $INBOUND_PORTS == none || $INBOUND_PORTS == host ]]; then
         state=$(docker exec remnanode /command/s6-svstat -o up,exitcode,signum /run/service/xray)
         case $state in
             'true '*) ok 'Процесс Xray запущен' ;;
-            'false 0 -1'|'false -1 -1') xray_up=0; warn 'Опубликован только API. Xray ещё не запущен, активные выходы не проверены.' ;;
+            'false 0 -1'|'false -1 -1') xray_up=0; warn 'Xray ещё не запущен, входы и активные выходы не проверены.' ;;
             *) die "Xray не работает (s6: $state). Проверьте журнал RemnaNode." ;;
         esac
     else
@@ -4251,24 +4426,50 @@ check_managed_compose() {
 }
 
 publish_ports() {
+    local live=$1 switching=$2
     render_compose > "$WORK_DIR/compose.yaml"
     if ! cmp -s "$WORK_DIR/compose.yaml" "$NODE_DIR/compose.yaml"; then
-        warn 'Меняю публикации. Пересоздание RemnaNode прервёт активные подключения.'
+        warn 'Пересоздание RemnaNode прервёт активные подключения.'
         deploy_node
+        if [[ $live == true ]]; then wait_xray; fi
     fi
     verify_install
-    if [[ -n $SOCKS_GATEWAY ]]; then verify_psiphon "$SOCKS_GATEWAY"; fi
+    if [[ -n $SOCKS_GATEWAY ]]; then
+        if ((switching)); then
+            install_psiphon
+            SOCKS_GATEWAY=$(<"$STATE_DIR/psiphon.gateway")
+        else
+            verify_psiphon "$SOCKS_GATEWAY"
+        fi
+        sync_local_outbounds "$STATE_DIR/xray-profile.json"
+    fi
+    if [[ $live == true ]]; then
+        check_xray_process
+        if [[ $ONLY == ports && ${#LOCAL_INBOUNDS[@]} != 0 ]]; then check_inbound_listeners; fi
+    fi
+    reconcile_outbounds apply
 }
 
 rollback_publications() {
     if [[ -s $WORK_DIR/previous.yaml && ! -e $WORK_DIR/rollback.done ]]; then
         (rollback_deploy 1) || :
     fi
+    if [[ -s $WORK_DIR/previous.gateway ]]; then
+        restore_file "$WORK_DIR/previous.gateway" "$STATE_DIR/psiphon.gateway" 600 || :
+        if [[ -s $WORK_DIR/previous.psiphon ]]; then
+            if ! restore_file "$WORK_DIR/previous.psiphon" /etc/default/vps-psiphon 600 ||
+               ! systemctl restart vps-psiphon.service; then
+                warn 'Проверьте восстановление Psiphon.'
+            fi
+        fi
+    fi
     if ((settings_committed)); then restore_file "$settings_backup" "$STATE_DIR/settings.conf" 600; fi
     if ((summary_committed)); then restore_file "$summary_backup" "$STATE_DIR/panel-summary.md" 600; fi
 }
 
 commit_publications() {
+    render_summary > "$WORK_DIR/summary.new"
+    settings > "$WORK_DIR/settings.new"
     mv -f "$WORK_DIR/settings.new" "$STATE_DIR/settings.conf"
     settings_committed=1
     mv -f "$WORK_DIR/summary.new" "$STATE_DIR/panel-summary.md"
@@ -4276,25 +4477,48 @@ commit_publications() {
 }
 
 stage_publications() {
-    render_summary > "$WORK_DIR/summary.new"
-    settings > "$WORK_DIR/settings.new"
     install -m 600 "$STATE_DIR/settings.conf" "$settings_backup"
     install -m 600 "$STATE_DIR/panel-summary.md" "$summary_backup"
 }
 
 change_ports() (
-    local old=$INBOUND_PORTS settings_committed=0 summary_committed=0
+    local old=$INBOUND_PORTS settings_committed=0 summary_committed=0 live confirmed='' switching=0
     local settings_backup=$WORK_DIR/settings.old summary_backup=$WORK_DIR/summary.old
     if [[ -e $SHAPER_DIR && $INBOUND_PORTS != "$NEW_INBOUND_PORTS" ]]; then
         die 'Перед сменой портов снимите лимит: --only shaper --limit off. После переноса задайте его снова.'
     fi
     check_managed_compose
+    verify_node_image
+    check_local_mount
+    render_local_outbounds > "$WORK_DIR/expected-outbounds.json"
+    cmp -s "$WORK_DIR/expected-outbounds.json" "$NODE_DIR/xray-local/$LOCAL_OUTBOUNDS" ||
+        die 'Файл локальных выходов отличается от сохранённого состояния. Сначала проверьте xray-local и --only psiphon.'
+    live=$(docker exec remnanode /command/s6-svstat -o up /run/service/xray)
+    [[ $live == true || $live == false ]] || die 'Не удалось определить состояние Xray.'
+    if [[ $old != "$NEW_INBOUND_PORTS" && ( $old == host || $NEW_INBOUND_PORTS == host ) ]]; then
+        switching=1
+        if [[ $NEW_INBOUND_PORTS == host ]]; then
+            warn 'Docker host: каждый вход профиля станет слушать прямо на VPS. За Caddy нужен listen=127.0.0.1. Не используйте wildcard.'
+            if [[ $live == true ]]; then check_host_inbounds; fi
+        else
+            warn 'Возврат к bridge: для публикаций нужен listen=0.0.0.0 внутри контейнера. Не меняйте на wildcard до выхода из host.'
+        fi
+        if (( ! NON_INTERACTIVE )); then
+            choose confirmed 'Сменить сеть и пересоздать RemnaNode с разрывом подключений?' нет
+            if ((!confirmed)); then log 'Изменения отменены.'; return; fi
+        fi
+    fi
     INBOUND_PORTS=$NEW_INBOUND_PORTS
     validate_settings
-    check_free_inbounds "$old"
+    # When leaving host, the current Xray still owns the target sockets.
+    # Docker validates the new bindings after stopping it, under rollback.
+    if [[ $old != host ]]; then check_free_inbounds "$old"; fi
+    if ((switching)) && [[ -n $SOCKS_GATEWAY ]]; then
+        install -m 600 "$STATE_DIR/psiphon.gateway" "$WORK_DIR/previous.gateway"
+    fi
     stage_publications
     trap 'rollback_publications' EXIT
-    publish_ports
+    publish_ports "$live" "$switching"
     commit_publications
     trap - EXIT
     show_summary
@@ -4432,7 +4656,9 @@ upgrade_second_ip() (
         verify_install
         check_ws_upgrade
     else
-        publish_ports
+        local live
+        live=$(docker exec remnanode /command/s6-svstat -o up /run/service/xray)
+        publish_ports "$live" 0
     fi
     commit_publications
     commit_routing

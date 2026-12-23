@@ -28,14 +28,14 @@ bash <(curl -fsSL https://raw.githubusercontent.com/nellex/remna-install/main/in
 | Ответ | Как подключаются клиенты |
 | :--- | :--- |
 | <kbd>Enter</kbd> | **Через nginx** · `--ws`<br>WebSocket и TCP/TLS на `443`. Подготовьте [два домена](#dns) и почту. Скрипт выпустит сертификат Let's Encrypt и настроит продление. |
-| <kbd>нет</kbd> | **Напрямую в Xray** · `--no-ws`<br>Укажите TCP/UDP-порты своего профиля или оставьте только API. Скрипт не запрашивает домены и не устанавливает nginx и Certbot. |
+| <kbd>нет</kbd> | **Свой профиль Xray** · `--no-ws`<br>Выберите сеть хоста (`host`), порты Docker или только API. Скрипт не запрашивает домены и не устанавливает nginx и Certbot. |
 
 Дальше выберите <kbd>1</kbd> для одного IPv4 или <kbd>2</kbd> для двух (по умолчанию). Проверьте адреса и порты, выберите [дополнения](#дополнения) и вставьте только значение ключа, без кавычек и `SECRET_KEY=`. После применения профиля [проверьте ноду](#использование).
 
 > [!WARNING]
 > Ключ ноды и ссылки `vless://` видны при вводе. Не записывайте терминал. До нажатия Enter строку можно очистить сочетанием <kbd>Ctrl</kbd> + <kbd>U</kbd>.
 
-### Без nginx и WS
+### Без встроенного nginx
 
 Чтобы сразу выбрать свой профиль, оптимизацию сети, WARP и Psiphon, запустите **вместо** первой команды:
 
@@ -43,7 +43,16 @@ bash <(curl -fsSL https://raw.githubusercontent.com/nellex/remna-install/main/in
 bash <(curl -fsSL https://raw.githubusercontent.com/nellex/remna-install/main/install.sh) --no-ws --optimize --warp --psiphon
 ```
 
-`--warp` означает согласие с [условиями Cloudflare](https://www.cloudflare.com/application/terms/). На вопрос о портах введите, например, `443/tcp,8443/udp`. Нажмите <kbd>Enter</kbd> (`none`), чтобы опубликовать **только API** и [добавить входы позже](#изменение-портов). Слушатели и TLS задаёт ваш профиль Xray.
+`--warp` означает согласие с [условиями Cloudflare](https://www.cloudflare.com/application/terms/). На вопрос о портах ответьте так же, как для `--inbound-ports`:
+
+| Значение | Где будет доступен вход |
+| :--- | :--- |
+| `none` (Enter) | Docker bridge, на VPS опубликован **только API**. |
+| `local:27020/tcp` | Для Caddy на этой VPS: `127.0.0.1:27020` на хосте. Внутри контейнера `listen` должен быть `0.0.0.0`, не `127.0.0.1`. |
+| `443/tcp,8443/udp` | Публичные порты на клиентском IP. Можно сочетать с `local:` в одном списке. |
+| `host` | Xray сам открывает порты на VPS по `listen` профиля, без списка Docker и пересоздания при каждом изменении профиля. |
+
+Для уже установленной ноды см. [изменение портов](#изменение-портов). В обоих вариантах за Caddy путь до сервиса и наличие TLS определяются входом Xray, не внешним URL.
 
 ### Предпросмотр
 
@@ -99,7 +108,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/nellex/remna-install/main/in
 | :--- | :--- |
 | **A** · API | `2112/tcp` по умолчанию. В firewall провайдера разрешите доступ только с IP панели. |
 | **B** · nginx | `80/tcp` для HTTP-01 и `443/tcp` для клиентов. Оба порта публичные и фиксированные. |
-| **B** · Docker | `--inbound-ports` для режима без nginx. Номера портов снаружи и в контейнере совпадают. |
+| **B** · Docker bridge | Явные пары `порт/протокол` без `local:`. Номера снаружи и в контейнере совпадают. |
+| Docker host | API на A; в профиле Xray задайте `listen` явно для каждого входа. |
 | Локально | `18080`, `27020`, `27021` — внутренние TCP-порты nginx, WS и TCP. Не открывайте их наружу. |
 
 <details>
@@ -229,7 +239,28 @@ bash <(curl -fsSL https://raw.githubusercontent.com/nellex/remna-install/main/in
 
 ### Изменение портов
 
-**Только `--no-ws`.** Изменение списка пересоздаёт контейнер и прерывает подключения. Указывайте весь список, не только новые порты:
+**Только `--no-ws`.** Обновление сети уже установленной ноды не требует переустановки, нового ключа или `--only update` (это смена образа). Изменение сети или списка пересоздаёт RemnaNode и **прерывает подключения**. Сначала снимите активный шейпер. При ошибке проверки скрипт возвращает прежнюю конфигурацию и привязку управляемого Psiphon.
+
+**Caddy на этой же VPS, профиль слушает `0.0.0.0`:** оставьте bridge и откройте порт только локально. Подставьте номер из профиля. Для примера адрес сервиса в Caddy — `127.0.0.1:27020`, не порт API.
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/nellex/remna-install/main/install.sh) \
+  --only ports --inbound-ports local:27020/tcp
+```
+
+**Все входы из профиля без перечисления портов:** для новой ноды используйте `--no-ws --inbound-ports host`. Для действующей ноды сначала задайте за прокси `"listen": "127.0.0.1"` и примените профиль, затем выполните:
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/nellex/remna-install/main/install.sh) \
+  --only ports --inbound-ports host
+```
+
+> [!WARNING]
+> В `host` нет сетевой изоляции Docker. Без `listen`, с `0.0.0.0` или `::` вход может стать доступным из интернета **в обход Caddy**. Переход отклоняется, если работающий Xray сообщает такую привязку. Это не постоянный фильтр: проверяйте и следующие профили до применения. Если профиль общий с нодами bridge, не меняйте им `listen` на loopback — используйте `local:` или отдельный профиль.
+
+Для прямого публичного входа в `host` после перехода задайте клиентский IPv4 или `"listen": "env:REMNA_CLIENT_IP"` (B в `dual`). До перехода этот IP недоступен в контейнере bridge. Для смены IP в host используйте переменную, не старый адрес. Не занимайте порт API, `1080` при Psiphon и порты других сервисов. В `host` проверьте `ss -lntup` и `--check`, а не `docker port`. Шейпер для динамических портов `host` недоступен. При возврате в bridge сначала перейдите на `none` с локальными входами, затем верните `listen` для bridge и задайте список публикаций.
+
+**Публичные порты Docker bridge:** указывайте весь список, включая сохраняемые `local:`, не только новые порты:
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/nellex/remna-install/main/install.sh) \
@@ -299,7 +330,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/nellex/remna-install/main/in
 | `shaper` | [Ограничить скорость на IPv4 клиента](#скорость-на-клиентский-ip). |
 | `optimize` | BBR и `fq` при поддержке ядром, буферы, лимиты и журналы. |
 | `warp` | WireGuard в Xray через [wgcf](https://github.com/ViRb3/wgcf). |
-| `psiphon` | [Приватный SOCKS5](https://github.com/Chara-Freedom/vps-psiphon) на шлюзе Docker. Нужен `/dev/net/tun`. |
+| `psiphon` | [Приватный SOCKS5](https://github.com/Chara-Freedom/vps-psiphon) на шлюзе Docker или `127.0.0.1` в сети host. Нужен `/dev/net/tun`. |
 | `dns` | Проверка и настройка [DNS ноды](#dns) через поддерживаемый менеджер. |
 | `xanmod` | Установка ядра XanMod LTS из временного источника APT. |
 
@@ -310,7 +341,13 @@ bash <(curl -fsSL https://raw.githubusercontent.com/nellex/remna-install/main/in
 
 Регистрация WARP означает принятие [условий Cloudflare](https://www.cloudflare.com/application/terms/). Вместо регистрации можно передать приватный файл wgcf через `--warp-profile FILE`.
 
-Если Xray работает, скрипт заменяет заглушки `blackhole` без перезапуска. Иначе выходы загрузятся с профилем. `--check` только сверяет их. Для старой заглушки повторите `--only warp` или `--only psiphon` обновлённым скриптом. Если у тега уже есть другой активный выход, проверьте настройки до перезапуска Xray из панели.
+Если Xray работает, скрипт заменяет заглушки `blackhole` без перезапуска. Иначе выходы загрузятся с профилем. `--check` только сверяет их. Для действующей ноды с ошибкой `psiphon-out`:
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/nellex/remna-install/main/install.sh) --only psiphon
+```
+
+Скрипт проверит выход через SOCKS5 и исправит устаревший локальный SOCKS на `1080` без авторизации. При смене сети `--only ports` также переносит настроенный Psiphon. Другой активный обработчик не заменяется автоматически: только если тег предназначен именно для этого выхода, используйте `--only psiphon --replace-psiphon`. Это прерывает соединения через заменяемый выход. Действующий WireGuard не вытесняется. После обновления запустите `--check`.
 
 </details>
 

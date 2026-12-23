@@ -28,14 +28,14 @@ Both commands work in Bash and Zsh and fetch the current version from `main` wit
 | Answer | How clients connect |
 | :--- | :--- |
 | <kbd>Enter</kbd> | **Through nginx** · `--ws`<br>WebSocket and TCP/TLS share `443`. Prepare [two hostnames](#dns) and an email address. The script handles Let's Encrypt issuance and renewal. |
-| <kbd>no</kbd> | **Straight to Xray** · `--no-ws`<br>Publish the TCP/UDP ports of your own profile, or just the API. No hostname prompts, nginx installation or Certbot setup. |
+| <kbd>no</kbd> | **Your Xray profile** · `--no-ws`<br>Choose host networking, Docker port bindings or just the API. No hostname prompts, nginx installation or Certbot setup. |
 
 Next, choose <kbd>1</kbd> for one IPv4 address or <kbd>2</kbd> for two (default). Confirm addresses and ports, select [optional components](#optional-components) and paste the key value without quotes or the `SECRET_KEY=` prefix. After applying your profile, [check the node](#usage).
 
 > [!WARNING]
 > The node key and `vless://` links are visible as you type. Do not record the terminal. Press <kbd>Ctrl</kbd> + <kbd>U</kbd> to clear the line before pressing Enter.
 
-### Without nginx or WS
+### Without bundled nginx
 
 To use your own profile with network tuning, WARP and Psiphon, run this **instead of** the first command:
 
@@ -43,7 +43,16 @@ To use your own profile with network tuning, WARP and Psiphon, run this **instea
 bash <(curl -fsSL https://raw.githubusercontent.com/nellex/remna-install/main/install.sh) --no-ws --optimize --warp --psiphon
 ```
 
-`--warp` implies acceptance of [Cloudflare's terms](https://www.cloudflare.com/application/terms/). At the port prompt enter, for example, `443/tcp,8443/udp`. Press <kbd>Enter</kbd> (`none`) to publish **only the API** and [add ports later](#changing-ports). Your Xray profile defines the listeners and TLS.
+`--warp` implies acceptance of [Cloudflare's terms](https://www.cloudflare.com/application/terms/). The port prompt and `--inbound-ports` accept the same choices:
+
+| Value | Where the inbound is accessible |
+| :--- | :--- |
+| `none` (Enter) | Docker bridge, **only the API** published on the VPS. |
+| `local:27020/tcp` | For Caddy on this VPS: `127.0.0.1:27020` on the host. Inside the container set `listen` to `0.0.0.0`, not `127.0.0.1`. |
+| `443/tcp,8443/udp` | Public ports on the client IP. Can be combined with `local:` in the same list. |
+| `host` | Xray opens sockets on the VPS according to the profile's `listen` values. No Docker list or container recreation on each profile change. |
+
+For installed nodes see [changing ports](#changing-ports). Behind Caddy, the upstream path and TLS settings come from the Xray inbound, not the external URL.
 
 ### Preview
 
@@ -99,7 +108,8 @@ Alongside Compose, `node-preview` contains nginx configuration files and a basic
 | :--- | :--- |
 | **A** · API | `2112/tcp` by default. Restrict access to the panel's IP in your provider's firewall. |
 | **B** · nginx | `80/tcp` for HTTP-01 and `443/tcp` for clients. Both ports are public and fixed. |
-| **B** · Docker | `--inbound-ports` in the mode without nginx. The host and container use the same port numbers. |
+| **B** · Docker bridge | Explicit `port/protocol` pairs without `local:`. The host and container use the same port numbers. |
+| Docker host | API on A; specify `listen` explicitly for each Xray inbound. |
 | Local | `18080`, `27020`, `27021` are internal TCP ports for nginx, WS and TCP. Keep them private. |
 
 <details>
@@ -229,7 +239,28 @@ bash <(curl -fsSL https://raw.githubusercontent.com/nellex/remna-install/main/in
 
 ### Changing ports
 
-**Only for `--no-ws`.** Changing bindings recreates the container and interrupts connections. Supply the entire list, not just the new ports:
+**Only for `--no-ws`.** Upgrade the network of an existing node without reinstalling, changing keys or running `--only update` (image update). Changing network or bindings recreates RemnaNode and **interrupts connections**. Disable any active shaper first. On verification failure the installer restores the previous configuration and managed Psiphon binding.
+
+**Caddy on the same VPS with a profile listening on `0.0.0.0`:** keep bridge networking and publish only on loopback. Substitute the port from your profile. In this example use `127.0.0.1:27020` in Caddy, not the API port.
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/nellex/remna-install/main/install.sh) \
+  --only ports --inbound-ports local:27020/tcp
+```
+
+**Profile-driven ports without a list:** for new nodes use `--no-ws --inbound-ports host`. For existing nodes first apply a profile with `"listen": "127.0.0.1"` behind the proxy, then run:
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/nellex/remna-install/main/install.sh) \
+  --only ports --inbound-ports host
+```
+
+> [!WARNING]
+> Host networking removes Docker's network isolation. Omitting `listen` or using `0.0.0.0` or `::` can expose an inbound to the internet **bypassing Caddy**. Migration refuses these bindings on a running Xray. This is not a permanent filter: review future profiles before applying them. Do not change a shared bridge profile to loopback; use `local:` or a separate profile.
+
+For direct public access after switching to host, use the client IPv4 or `"listen": "env:REMNA_CLIENT_IP"` (B in `dual`). This IP is not available inside bridge containers. Use the variable instead of a fixed address when migrating to a second IP. Avoid the API port, `1080` with Psiphon, and other services' ports. Use `ss -lntup` and `--check`, not `docker port`. The shaper does not support dynamic host ports. To return to bridge, first switch to `none` with loopback inbounds, then restore the bridge `listen` setting and publish the required ports.
+
+**Public Docker bridge ports:** supply the entire list, including any `local:` entries you want to keep:
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/nellex/remna-install/main/install.sh) \
@@ -299,7 +330,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/nellex/remna-install/main/in
 | `shaper` | [Limit bandwidth per client IPv4](#per-ip-bandwidth-limits). |
 | `optimize` | BBR and `fq` where supported, buffers, limits and logs. |
 | `warp` | WireGuard in Xray via [wgcf](https://github.com/ViRb3/wgcf). |
-| `psiphon` | [Private SOCKS5](https://github.com/Chara-Freedom/vps-psiphon) on the Docker gateway. Requires `/dev/net/tun`. |
+| `psiphon` | [Private SOCKS5](https://github.com/Chara-Freedom/vps-psiphon) on the Docker gateway or `127.0.0.1` in host mode. Requires `/dev/net/tun`. |
 | `dns` | Check and configure [node DNS](#dns) through a supported manager. |
 | `xanmod` | Install the XanMod LTS kernel from a temporary APT source. |
 
@@ -310,7 +341,13 @@ Adding an outbound does not redirect all traffic. The basic profile defaults to 
 
 WARP registration implies acceptance of [Cloudflare's terms](https://www.cloudflare.com/application/terms/). To use a private wgcf file instead, pass `--warp-profile FILE`.
 
-If Xray is running, the script replaces `blackhole` placeholders without restarting it. Otherwise the outbounds load with the profile. `--check` only inspects them. For a stale placeholder, rerun `--only warp` or `--only psiphon` with the updated script. If the tag already has another active outbound, review the settings before restarting Xray from the panel.
+If Xray is running, the script replaces `blackhole` placeholders without restarting it. Otherwise the outbounds load with the profile. `--check` only inspects them. For an existing node reporting a `psiphon-out` mismatch:
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/nellex/remna-install/main/install.sh) --only psiphon
+```
+
+The installer verifies SOCKS5 egress and repairs a stale local unauthenticated SOCKS target on `1080`. Network changes with `--only ports` also migrate configured Psiphon. Other active handlers are not replaced automatically. Only if the tag is reserved for this outbound, use `--only psiphon --replace-psiphon`. This interrupts connections using the replaced handler. Active WireGuard is not evicted. Run `--check` after the upgrade.
 
 </details>
 
