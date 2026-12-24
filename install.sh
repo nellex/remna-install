@@ -1,4 +1,18 @@
 #!/usr/bin/env bash
+# A process substitution is a one-shot pipe. Keep the actual downloaded body
+# for the local command, never fetch a potentially different revision again.
+if [[ ${BASH_SOURCE[0]:-$0} == "$0" && -p ${BASH_SOURCE[0]:-/dev/stdin} &&
+      ${1:-} != --help && ${1:-} != -h ]]; then
+    set -e
+    umask 077
+    script=$(mktemp)
+    trap 'rm -f -- "$script"' EXIT
+    { printf '#!/usr/bin/env bash\n'; cat "${BASH_SOURCE[0]:-/dev/stdin}"; } > "$script"
+    grep -Fxq '# End of remna-install' "$script" || { echo 'Неполная загрузка установщика.' >&2; exit 1; }
+    bash "$script" "$@"
+    exit
+fi
+# Managed by remna-install: remnainstall
 # Remnawave Node with optional nginx on Debian 12/13 or Ubuntu 22.04+ amd64.
 set +x
 set -Eeuo pipefail
@@ -26,7 +40,9 @@ readonly NAME_RULE='Имя ноды: от 1 до 31 символа. Начнит
 readonly PORT_RULE='укажите отдельный свободный TCP-порт 1024–65535 без ведущих нулей. Для Psiphon оставьте 1080 свободным.'
 NODE_IMAGE=remnawave/node@sha256:3d5fde656a36920f53c5c080f2dc821df8318f453803b07c4e5242752a549d69
 NODE_VERSION='' PREVIOUS_IMAGE=''
-LIMIT='' QUOTA='' PENALTY=''
+LIMIT='' QUOTA='' PENALTY='' SHAPER_PORTS='' WHITELIST='' WHITELIST_ENTRY=''
+readonly WHITELIST_FILE=$STATE_DIR/shaper-whitelist
+readonly LOCAL_CLI=/usr/local/bin/remnainstall
 readonly SHAPER_DIR=$STATE_DIR/shaper SHAPER_UNIT=/etc/systemd/system/remna-shaper.service
 readonly COMPOSE_BINARY_URL=https://github.com/docker/compose/releases/download/v2.40.3/docker-compose-linux-x86_64
 readonly COMPOSE_BINARY_SHA256=dba9d98e1ba5bfe11d88c99b9bd32fc4a0624a30fafe68eea34d61a3e42fd372
@@ -130,8 +146,10 @@ on_error() {
 
 usage() {
     cat <<'HELP'
-Использование: bash install.sh [параметры]
-Без параметров — интерактивная установка через /dev/tty.
+Использование: bash install.sh [параметры] или remnainstall [параметры]
+Без параметров: bash install.sh — мастер установки; remnainstall — меню ноды.
+Повторный запуск мастера из локальной команды: remnainstall --install.
+На прежней установке: bash install.sh --only cli (добавить или обновить remnainstall).
 SECRET_KEY и ссылка VLESS видны при вводе. Не включайте их в скриншоты и записи терминала.
 
   --ws                   nginx, WS и TCP/TLS на 443 (по умолчанию)
@@ -188,6 +206,10 @@ SECRET_KEY и ссылка VLESS видны при вводе. Не включа
   --quota MiB/SEC        с --limit: квота за окно в секундах, например 500/60
   --penalty Mbps/SEC     с --quota: сниженная скорость и длительность, например 10/120
                          Целые: скорость 1–100000, МиБ 1–1000000, секунды 1–86400.
+  --shaper-ports LIST    внешние порты шейпера, например 443/tcp,443/udp, или auto.
+                         Не открывает порты. С --limit или отдельно при активном шейпере.
+  --whitelist ДЕЙСТВИЕ   только --only shaper: add IPv4[/N], remove IPv4[/N], list, clear.
+                         Исключения из скорости и квот в обе стороны, не правила доступа.
   --node-version REF     с --only update: тег X.Y.Z или sha256:… образа remnawave/node вместо latest
   --zram                 дополнительно к оптимизации: ZRAM на небольших VPS
   --xanmod               XanMod LTS последним, без постоянного репозитория APT;
@@ -195,7 +217,8 @@ SECRET_KEY и ссылка VLESS видны при вводе. Не включа
   --no-warp, --no-psiphon, --no-optimize, --no-zram, --no-xanmod
                          пропустить этап, уже установленные компоненты не удалять
   --only ЭТАП            на установленной ноде: profile, logs, warp, psiphon, optimize, xanmod,
-                         ports, second-ip, routing, dns, shaper, update, rollback
+                         ports, second-ip, routing, dns, shaper, update, rollback, cli
+                         cli: установить локальную команду из этой копии, не меняя ноду
                          shaper: мастер или --limit DL/UL [--quota MiB/SEC --penalty Mbps/SEC];
                          --limit status — проверить, --limit off — снять ограничение
                          update: обновить только RemnaNode, rollback: вернуть прошлый образ;
@@ -255,7 +278,18 @@ parse_args() {
                 [[ -z ${!option} ]] || die "повторный параметр $1"
                 printf -v "$option" '%s' "$enabled"
                 shift; continue ;;
-            --limit|--quota|--penalty|--node-version)
+            --whitelist)
+                [[ -z $WHITELIST ]] || die 'повторный параметр --whitelist'
+                WHITELIST=${2:-}
+                case $WHITELIST in
+                    add|remove)
+                        [[ -n ${3:-} && $3 != --* ]] || die "--whitelist $WHITELIST требует IPv4 или CIDR"
+                        WHITELIST_ENTRY=$3; shift 3 ;;
+                    list|clear) shift 2 ;;
+                    *) die '--whitelist: add IPv4[/N], remove IPv4[/N], list или clear' ;;
+                esac
+                continue ;;
+            --limit|--quota|--penalty|--shaper-ports|--node-version)
                 (($# >= 2)) && [[ -n $2 && $2 != --* ]] || die "$1 требует значение"
                 option=${1#--}; option=${option/-/_}; option=${option^^}
                 [[ -z ${!option} ]] || die "повторный параметр $1"
@@ -290,9 +324,12 @@ parse_args() {
     if [[ -n $NODE_VERSION ]]; then
         [[ $ONLY == update && $NODE_VERSION =~ ^([0-9]+\.[0-9]+\.[0-9]+|sha256:[0-9a-f]{64})$ ]] || die '--node-version: нужен тег X.Y.Z или digest sha256 с --only update'
     fi
-    if [[ -n $LIMIT$QUOTA$PENALTY ]]; then
+    if [[ -n $WHITELIST ]]; then
+        [[ $ONLY == shaper && -z $LIMIT$QUOTA$PENALTY$SHAPER_PORTS ]] || die '--whitelist используется отдельно с --only shaper'
+    fi
+    if [[ -n $LIMIT$QUOTA$PENALTY$SHAPER_PORTS ]]; then
         [[ $MODE == install || $MODE == render || $ONLY == shaper ]] || die 'параметры шейпера доступны при установке, --render или --only shaper'
-        valid_shaper || die "$SHAPER_RULE"
+        if [[ -n $LIMIT$QUOTA$PENALTY || $ONLY != shaper ]]; then valid_shaper || die "$SHAPER_RULE"; fi
     fi
     if [[ -n $ROUTING$CLIENT_GATEWAY ]]; then
         [[ $MODE == install || $ONLY == routing || $ONLY == second-ip ]] || die 'маршрутизация доступна при установке и с --only routing или second-ip'
@@ -323,8 +360,8 @@ parse_args() {
             case $ONLY in
                 warp) WARP=1 ;; psiphon) PSIPHON=1 ;; optimize) OPTIMIZE=1 ;; xanmod) XANMOD=1 ;;
                 routing) ROUTING=1 ;;
-                logs|profile|ports|second-ip|dns|shaper|update|rollback) ;;
-                *) die '--only: profile, logs, ports, warp, psiphon, optimize, xanmod, second-ip, routing, dns, shaper, update или rollback' ;;
+                logs|profile|ports|second-ip|dns|shaper|update|rollback|cli) ;;
+                *) die '--only: profile, logs, ports, warp, psiphon, optimize, xanmod, second-ip, routing, dns, shaper, update, rollback или cli' ;;
             esac
             if [[ $ONLY == second-ip && -z $CLIENT_IP ]]; then die '--only second-ip требует --client-ip IP B'; fi
         fi
@@ -492,7 +529,7 @@ select_components() {
     fi
     choose PSIPHON 'Установить Psiphon (SOCKS5, нужен /dev/net/tun)?' да
     choose OPTIMIZE 'Оптимизировать сеть, лимиты и журналы?' да
-    if [[ $MODE == install && -z $LIMIT && ! -e $SHAPER_DIR ]] && ((WS || ${#INBOUNDS[@]})); then
+    if [[ $MODE == install && -z $LIMIT && ! -e $SHAPER_DIR ]]; then
         local enabled=''
         choose enabled 'Ограничить скорость на внешний IPv4 клиента? За NAT лимит общий' нет
         if ((enabled)); then prompt_shaper; fi
@@ -510,7 +547,7 @@ readonly SHAPER_RULE='Нужен --limit DL/UL в Мбит/с (1–100000). Дл
 
 valid_shaper() {
     if [[ $ONLY == shaper && ( $LIMIT == off || $LIMIT == status ) ]]; then
-        [[ -z $QUOTA$PENALTY ]]; return
+        [[ -z $QUOTA$PENALTY$SHAPER_PORTS ]]; return
     fi
     local pair='^[1-9][0-9]{0,6}/[1-9][0-9]{0,5}$'
     [[ $LIMIT =~ $pair ]] && (( ${LIMIT%/*} <= 100000 && ${LIMIT#*/} <= 100000 )) || return 1
@@ -520,25 +557,53 @@ valid_shaper() {
            ${PENALTY%/*} < ${LIMIT%/*} && ${PENALTY%/*} < ${LIMIT#*/} ))
 }
 
+prompt_shaper_ports() {
+    local fallback=auto
+    if [[ -f $SHAPER_DIR/ports ]]; then fallback=$(<"$SHAPER_DIR/ports"); fi
+    if ((!WS && !${#INBOUNDS[@]})) && [[ $fallback == auto ]]; then fallback=''; fi
+    log 'Для Caddy укажите внешний порт, например 443/tcp. Учитывается весь трафик на нём, включая сайт.'
+    while :; do
+        prompt SHAPER_PORTS 'Внешние порты (443/tcp,443/udp или auto)' "$fallback"
+        resolve_shaper_ports && return 0
+        warn "$SHAPER_PORT_RULE"
+    done
+}
+
 prompt_shaper() {
-    local dynamic='' fallback=100/30
+    local dynamic='' action='' confirm=''
+    log 'Скорость на внешний IPv4, не на UUID. За NAT или CDN лимит и исключения общие.'
     if [[ $ONLY == shaper ]]; then
-        fallback=status
-        log 'На IPv4, не на UUID. status — посмотреть, off — отключить. Новый лимит заменяет старый.'
+        menu_items 'Состояние' 'Изменить лимит и квоту' 'Внешние порты шейпера' \
+            'Белый список: показать' 'Добавить IP или подсеть' 'Удалить IP или подсеть' \
+            'Очистить белый список' 'Отключить шейпер'
+        prompt action 'Действие (0 — назад)' 1
+        case $action in
+            0) return ;;
+            1|status) LIMIT=status; return ;;
+            2) ;;
+            3) prompt_shaper_ports; return ;;
+            4) WHITELIST=list; return ;;
+            5|6)
+                if [[ $action == 5 ]]; then WHITELIST=add; else WHITELIST=remove; fi
+                prompt WHITELIST_ENTRY 'IPv4 или адрес сети с префиксом, например 192.0.2.0/24'; return ;;
+            7) choose confirm 'Снять все исключения?' нет; if ((confirm)); then WHITELIST=clear; fi; return ;;
+            8|off) choose confirm 'Снять лимиты и отключить автозапуск?' нет; if ((confirm)); then LIMIT=off; fi; return ;;
+            *) die 'Выберите действие из списка.' ;;
+        esac
     fi
     while :; do
         QUOTA='' PENALTY='' dynamic=''
-        prompt LIMIT 'Скачивание/отдача, Мбит/с на IP (например 100/30)' "$fallback"
-        if ! valid_shaper; then warn "$SHAPER_RULE"; continue; fi
-        [[ $LIMIT != status && $LIMIT != off ]] || return 0
+        prompt LIMIT 'Скачивание/отдача, Мбит/с на IP' 100/30
+        if [[ $LIMIT == status || $LIMIT == off ]] || ! valid_shaper; then warn "$SHAPER_RULE"; continue; fi
         choose dynamic 'Временно снижать скорость после превышения квоты?' нет
         if ((dynamic)); then
             prompt QUOTA 'Квота: МиБ/секунды, отдельно на каждое направление' 500/60
             prompt PENALTY 'Сниженная скорость/длительность в секундах (например 10/120)'
         fi
-        if valid_shaper; then return 0; fi
+        if valid_shaper; then break; fi
         warn "$SHAPER_RULE"
     done
+    prompt_shaper_ports
 }
 
 valid_node_name() {
@@ -571,23 +636,42 @@ validate_ports() {
     done
 }
 
-parse_inbounds() {
-    local item binding port
+parse_bindings() {
+    local list=$1 item binding port
+    local -n public_bindings=$2
     local -a items
     local -A seen=()
-    INBOUNDS=() LOCAL_INBOUNDS=()
-    [[ $INBOUND_PORTS != none && $INBOUND_PORTS != host ]] || return 0
-    [[ -n $INBOUND_PORTS && $INBOUND_PORTS != *, && $INBOUND_PORTS != *$'\n'* ]] || return 1
-    IFS=, read -r -a items <<< "$INBOUND_PORTS"
+    [[ -n $list && $list != *, && $list != *$'\n'* ]] || return 1
+    IFS=, read -r -a items <<< "$list"
     for item in "${items[@]}"; do
-        binding=${item#local:}
+        binding=$item
+        if [[ $2 == INBOUNDS ]]; then binding=${item#local:}; fi
         [[ $binding =~ ^([1-9][0-9]{0,4})/(tcp|udp)$ ]] || return 1
         port=${BASH_REMATCH[1]}
         ((port <= 65535)) && [[ $port != "$NODE_PORT" && -z ${seen[$binding]+x} ]] || return 1
         [[ $port != 1080 || ( $PSIPHON != 1 && -z $SOCKS_GATEWAY ) ]] || return 1
         seen[$binding]=1
-        if [[ $binding == "$item" ]]; then INBOUNDS+=("$binding"); else LOCAL_INBOUNDS+=("$binding"); fi
+        if [[ $binding == "$item" ]]; then public_bindings+=("$binding"); else LOCAL_INBOUNDS+=("$binding"); fi
     done
+}
+
+parse_inbounds() {
+    INBOUNDS=() LOCAL_INBOUNDS=()
+    [[ $INBOUND_PORTS == none || $INBOUND_PORTS == host ]] || parse_bindings "$INBOUND_PORTS" INBOUNDS
+}
+
+readonly SHAPER_PORT_RULE='Укажите --shaper-ports 443/tcp или список уникальных пар порт/tcp,порт/udp (1–65535), без local:, API и 1080 при Psiphon. Для auto нужен nginx или публичные входы Docker.'
+declare -a SHAPED=()
+resolve_shaper_ports() {
+    SHAPED=()
+    if [[ ${SHAPER_PORTS:-auto} != auto ]]; then
+        parse_bindings "$SHAPER_PORTS" SHAPED
+    elif ((WS)); then
+        SHAPED=(443/tcp)
+    else
+        SHAPED=("${INBOUNDS[@]}")
+        ((${#SHAPED[@]}))
+    fi
 }
 
 collect_ports() {
@@ -1126,9 +1210,6 @@ validate_settings() {
     [[ $IFACE =~ $iface_pattern && $CLIENT_IFACE =~ $iface_pattern ]] || die 'некорректное имя интерфейса'
     if (( ! WS )); then
         parse_inbounds || die "$INBOUND_RULE"
-        if [[ -n $LIMIT && $LIMIT != status && $LIMIT != off && ${#INBOUNDS[@]} == 0 ]]; then
-            die 'Шейпер без nginx требует списка публичных портов Docker bridge.'
-        fi
         validate_ports NODE_PORT
         return 0
     fi
@@ -1389,20 +1470,26 @@ fi
 SH
 }
 
-# The external port belongs to nginx or to a Docker publication, never to
-# the loopback hop from nginx to Xray. Use a separate map per direction.
+# Match the external port before the proxy or Docker loopback hop.
+select_shaper_ports() {
+    # A legacy policy has no override. Never import live state into --render.
+    if [[ -z $SHAPER_PORTS && $MODE != render && -f $SHAPER_DIR/ports ]]; then
+        SHAPER_PORTS=$(<"$SHAPER_DIR/ports")
+    fi
+    resolve_shaper_ports || die "$SHAPER_PORT_RULE"
+}
+
 shaper_scope() {
-    local ports=443/tcp
-    if ((!WS)); then local IFS=,; ports=${INBOUNDS[*]}; fi
-    printf '%s %s %s' "$CLIENT_IFACE" "$CLIENT_IP" "$ports"
+    local IFS=,
+    printf '%s %s %s' "$CLIENT_IFACE" "$CLIENT_IP" "${SHAPED[*]}"
 }
 
 render_shaper() {
     local dir=$1 ip binding proto quota=${QUOTA:-0/0} penalty=${PENALTY:-0/0}
-    local -a octets bindings=(443/tcp)
-    if ((!WS)); then bindings=("${INBOUNDS[@]}"); fi
-    ((${#bindings[@]})) || die 'Лимит недоступен без клиентских портов.'
+    local -a octets
+    select_shaper_ports
     mkdir -m 700 "$dir"
+    printf '%s\n' "${SHAPER_PORTS:-auto}" > "$dir/ports"
     printf '%s %s %s %s\n' "$(shaper_scope)" "$LIMIT" "$quota" "$penalty" > "$dir/policy"
     IFS=. read -r -a octets <<< "$CLIENT_IP"
     printf -v ip '%02x' "${octets[@]}"
@@ -1414,7 +1501,7 @@ render_shaper() {
         printf '#define PENALTY %sULL\n#define PENALTY_NS %sULL\n' \
             "${penalty%/*}" "$(( ${penalty#*/} * 1000000000 ))"
         printf 'static inline int published(unsigned binding) {\n    switch (binding) {\n'
-        for binding in "${bindings[@]}"; do
+        for binding in "${SHAPED[@]}"; do
             proto=6
             if [[ $binding == */udp ]]; then proto=17; fi
             printf '    case (%dU << 16) | %dU:\n' "$proto" "${binding%/*}"
@@ -1427,6 +1514,15 @@ render_shaper() {
 #include <linux/pkt_cls.h>
 #include <bpf/bpf_endian.h>
 #include <bpf/bpf_helpers.h>
+
+struct prefix { __u32 bits; __be32 address; };
+struct {
+    __uint(type, BPF_MAP_TYPE_LPM_TRIE);
+    __uint(map_flags, BPF_F_NO_PREALLOC);
+    __uint(max_entries, 65536);
+    __type(key, struct prefix);
+    __type(value, __u8);
+} exemptions SEC(".maps");
 
 struct client {
     __u64 next, start, bytes, until;
@@ -1460,6 +1556,8 @@ static __always_inline int limit(struct __sk_buff *skb, int upload, int pace)
         return TC_ACT_UNSPEC;
 
     __be32 peer = upload ? ip.saddr : ip.daddr;
+    struct prefix key = {32, peer};
+    if (bpf_map_lookup_elem(&exemptions, &key)) return TC_ACT_UNSPEC;
     struct client *c = bpf_map_lookup_elem(&clients, &peer);
     if (!c) {
         struct client empty = {};
@@ -1511,12 +1609,49 @@ SEC("tc/police") int remna_police(struct __sk_buff *s) { return limit(s, 0, 0); 
 char remna_license[] SEC("license") = "GPL";
 BPF
     } > "$dir/limit.c"
-    cat > "$dir/control" <<'PY'
+    render_shaper_control > "$dir/control"
+}
+
+render_shaper_control() {
+    cat <<'PY'
 # Managed by remna-install
-import hashlib, json, pathlib, subprocess, sys
+import ctypes as ct, errno, hashlib, ipaddress, json, os, pathlib, re, struct, subprocess, sys
 
 base = pathlib.Path(__file__).parent
 mode = sys.argv[1]
+
+def network(value):
+    try:
+        if re.fullmatch(r'[0-9.]+(?:/[1-9][0-9]?)?', value):
+            return ipaddress.IPv4Network(value, strict=True)
+    except ValueError:
+        pass
+    sys.exit('Нужен IPv4 или адрес сети с префиксом 1–32 без установленных битов хоста.')
+
+def read_entries(path):
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        sys.exit('Для белого списка нужен обычный файл.')
+    return {network(s) for s in path.read_text().splitlines()} if path.exists() else set()
+
+# Also runs standalone before the first limit, or with an older installed control.
+if mode == 'edit':
+    path, action, value = sys.argv[2:]
+    entries = read_entries(pathlib.Path(path))
+    if action == 'add':
+        entries.add(network(value))
+    elif action == 'remove':
+        entries.discard(network(value))
+    elif action == 'clear':
+        entries.clear()
+    elif action != 'list':
+        sys.exit('Неизвестное действие белого списка')
+    if len(entries) > 65536:
+        sys.exit('Лимит белого списка: 65536 записей.')
+    for net in sorted(entries):
+        print(net.network_address if net.prefixlen == 32 else net)
+    sys.exit(0)
+
+whitelist = base.parent / 'shaper-whitelist'
 dev, address, ports, rates, quota, penalty = (base / 'policy').read_text().split()
 obj = base / ('remna-' + hashlib.sha256((base / 'limit.c').read_bytes()).hexdigest()[:16] + '.o')
 pref, handle = '47831', '0x524d'
@@ -1532,7 +1667,7 @@ if mode == 'build':
                     '-I/usr/include/x86_64-linux-gnu', '-c', str(base / 'limit.c'), '-o', str(obj)], check=True)
     sys.exit(0)
 
-if mode not in ('apply', 'stop', 'check', 'preflight'):
+if mode not in ('apply', 'stop', 'check', 'preflight', 'sync'):
     sys.exit('Неизвестная операция шейпера')
 if mode == 'stop' and not (pathlib.Path('/sys/class/net') / dev).exists():
     sys.exit(0)
@@ -1542,6 +1677,8 @@ leaves = [q for q in queues if q['kind'] not in ('clsact', 'ingress', 'mq')]
 fq = root in ('fq', 'mq') and leaves and all(q['kind'] == 'fq' and
     q.get('options', {}).get('pacing', True) for q in leaves)
 sections = {'ingress': 'tc/up', 'egress': 'tc/down' if fq else 'tc/police'}
+
+programs = {}
 
 def attached(hook):
     entries = [entry for entry in tc('filter', 'show', 'dev', dev, hook, show=True)
@@ -1554,6 +1691,7 @@ def attached(hook):
         if int(str(opt.get('handle', 0)), 0) == int(handle, 0):
             for section in ('tc/up','tc/down','tc/police'):
                 if opt.get('bpf_name') == f'{obj.name}:[{section}]':
+                    programs[hook] = opt.get('prog', opt).get('id')
                     return section
     sys.exit(f'{dev} {hook}: приоритет {pref} занят чужим фильтром. Не изменяю его.')
 
@@ -1561,10 +1699,71 @@ def detach(hook):
     if attached(hook):
         tc('filter', 'del', 'dev', dev, hook, 'protocol', 'ip', 'pref', pref, 'handle', handle, 'bpf')
 
+# tc loads a separate map per hook. Only follow the IDs of our verified filters;
+# never find maps by global name or leave pins behind after the service stops.
+def exemption_map(prog_id):
+    ids = (ct.c_uint32 * 16)()
+    info = ct.create_string_buffer(64)
+    # Linux bpf_prog_info through nr_map_ids and the aligned map_ids pointer.
+    struct.pack_into('=IQ', info, 52, len(ids), ct.addressof(ids))
+    fd = bpf.bpf_prog_get_fd_by_id(prog_id)
+    try:
+        bpf.bpf_obj_get_info_by_fd(fd, info, ct.byref(ct.c_uint32(len(info))))
+    finally:
+        os.close(fd)
+    for map_id in ids[:struct.unpack_from('=I', info, 52)[0]]:
+        fd = bpf.bpf_map_get_fd_by_id(map_id)
+        meta = ct.create_string_buffer(40)  # bpf_map_info through name
+        bpf.bpf_obj_get_info_by_fd(fd, meta, ct.byref(ct.c_uint32(len(meta))))
+        if meta.raw[24:40].rstrip(b'\0') == b'exemptions' and struct.unpack_from('=II', meta, 8) == (8, 1):
+            return fd
+        os.close(fd)
+    sys.exit('Не найдена карта исключений шейпера.')
+
+def checked(result, function, args):
+    if result < 0:
+        err = ct.get_errno()
+        raise OSError(err, f'{function.__name__}: {os.strerror(err)}')
+    return result
+
+def map_keys(fd):
+    keys, last, key = set(), None, ct.create_string_buffer(8)
+    while bpf.bpf_map_get_next_key(fd, last, key) == 0:
+        last = key.raw
+        keys.add(last)
+    if ct.get_errno() != errno.ENOENT:
+        raise OSError(ct.get_errno(), 'Не удалось прочитать исключения')
+    return keys
+
+def replace_keys(fd, old, new):
+    for key in old - new:
+        bpf.bpf_map_delete_elem(fd, key)
+    for key in new - old:
+        bpf.bpf_map_update_elem(fd, key, b'\1', ct.c_uint64(0))
+
+def sync_exemptions():
+    path = pathlib.Path(sys.argv[2]) if mode == 'sync' else whitelist
+    wanted = {struct.pack('=I', n.prefixlen) + n.network_address.packed for n in read_entries(path)}
+    before = {fd: map_keys(fd) for fd in map(exemption_map, programs.values())}
+    if mode == 'check':
+        if any(keys != wanted for keys in before.values()):
+            sys.exit('Белый список не совпадает с действующими фильтрами.')
+    else:
+        try:
+            for fd, keys in before.items():
+                replace_keys(fd, keys, wanted)
+            if mode == 'sync':
+                os.replace(path, whitelist)
+        except BaseException:
+            for fd, keys in before.items():
+                replace_keys(fd, map_keys(fd), keys)
+            raise
+    print(f'Белый список: {len(wanted)} записей.')
+
 if not any(q['kind'] == 'clsact' for q in queues):
     if mode == 'stop':
         sys.exit(0)
-    if mode == 'check' or any(q['kind'] == 'ingress' for q in queues):
+    if mode in ('check', 'sync') or any(q['kind'] == 'ingress' for q in queues):
         sys.exit(f'{dev}: clsact недоступен, чужие очереди не заменяются')
     if mode == 'apply':
         tc('qdisc', 'add', 'dev', dev, 'clsact')
@@ -1587,6 +1786,13 @@ try:
             added.append(hook)
         if attached(hook) != section:
             sys.exit(f'{dev} {hook}: фильтр не соответствует настройкам; повторите --only shaper с лимитом')
+    if not all(programs.values()):
+        sys.exit('tc не сообщил ID программ шейпера. Проверьте версию iproute2.')
+    bpf = ct.CDLL('libbpf.so', use_errno=True)
+    for name in ('bpf_prog_get_fd_by_id', 'bpf_map_get_fd_by_id', 'bpf_obj_get_info_by_fd',
+                 'bpf_map_update_elem', 'bpf_map_delete_elem'):
+        getattr(bpf, name).errcheck = checked
+    sync_exemptions()
 except BaseException:
     for hook in added:
         detach(hook)
@@ -1618,20 +1824,38 @@ EOF
 }
 
 shaper_status() {
-    local dev address ports rest
+    local dev address ports rest SHAPER_PORTS=''
     if [[ ! -e $SHAPER_DIR && ! -e $SHAPER_UNIT ]]; then log 'Шейпер выключен.'; return; fi
+    select_shaper_ports
     read -r dev address ports rest < "$SHAPER_DIR/policy"
     [[ "$dev $address $ports" == "$(shaper_scope)" && -n $rest ]] || die 'Шейпер настроен для другой сети или портов.'
     if ! systemctl is-enabled --quiet remna-shaper.service || ! systemctl is-active --quiet remna-shaper.service; then
         die 'Служба remna-shaper не активна или не включена в автозапуск.'
     fi
     python3 -I "$SHAPER_DIR/control" check
+    log "Порты шейпера: ${SHAPER_PORTS:-auto}"
+}
+
+load_shaper_limit() {
+    local dev address ports extra
+    [[ -f $SHAPER_DIR/policy ]] || die 'Сначала задайте скорость через --limit DL/UL вместе с --shaper-ports.'
+    read -r dev address ports LIMIT QUOTA PENALTY extra < "$SHAPER_DIR/policy"
+    [[ $dev == "$CLIENT_IFACE" && $address == "$CLIENT_IP" && -n $ports && -z $extra ]] || die 'Проверьте сохранённую политику шейпера.'
+    if [[ $QUOTA == 0/0 && $PENALTY == 0/0 ]]; then QUOTA='' PENALTY=''; fi
+    if [[ $LIMIT == off || $LIMIT == status ]] || ! valid_shaper; then die "$SHAPER_RULE"; fi
 }
 
 configure_shaper() (
     local unit=remna-shaper.service candidate=$WORK_DIR/shaper backup=$WORK_DIR/old-shaper
-    local previous=0
+    local previous=0 entries=$WORK_DIR/whitelist
     if [[ $LIMIT == status ]]; then shaper_status; return; fi
+    if [[ -n $WHITELIST ]]; then
+        render_shaper_control | python3 -I - edit "$WHITELIST_FILE" "$WHITELIST" "$WHITELIST_ENTRY" > "$entries"
+        if [[ $WHITELIST == list ]]; then
+            if [[ -s $entries ]]; then cat "$entries"; else log 'Белый список пуст.'; fi
+            return
+        fi
+    fi
     shaper_unit > "$WORK_DIR/$unit"
     if [[ -e $SHAPER_DIR || -L $SHAPER_DIR || -e $SHAPER_UNIT || -L $SHAPER_UNIT ]]; then
         if [[ -L $SHAPER_UNIT || -L $SHAPER_DIR || ! -f $SHAPER_DIR/policy || ! -f $SHAPER_DIR/control ]] ||
@@ -1640,6 +1864,19 @@ configure_shaper() (
         fi
         previous=1
     fi
+    if [[ -n $WHITELIST ]]; then
+        if ((!previous)); then
+            mv -fT "$entries" "$WHITELIST_FILE"
+            ok 'Белый список сохранён. Будет применён при включении шейпера.'
+            return
+        fi
+        if [[ -f $SHAPER_DIR/ports ]]; then
+            python3 -I "$SHAPER_DIR/control" sync "$entries"
+            return
+        fi
+        log 'Обновляю прежний шейпер с сохранением лимита. Счётчики начнутся заново.'
+    fi
+    if [[ -z $LIMIT ]]; then load_shaper_limit; fi
     if [[ $LIMIT == off ]]; then
         if ((previous)); then
             systemctl stop "$unit"
@@ -1688,6 +1925,7 @@ configure_shaper() (
     fi
     systemctl enable --now "$unit"
     shaper_status
+    if [[ -n $WHITELIST ]]; then python3 -I "$SHAPER_DIR/control" sync "$entries"; fi
     trap - EXIT
 )
 
@@ -3075,6 +3313,7 @@ open_session() {
     wizard_header
     collect_settings
     validate_settings
+    if [[ -n $LIMIT ]]; then select_shaper_ports; fi
     check_clean_server
 
     install -d -m 700 "$STATE_DIR"
@@ -4667,16 +4906,194 @@ upgrade_second_ip() (
     show_summary
 )
 
+install_cli() (
+    local target marker='# Managed by remna-install: remnainstall'
+    if [[ -e $LOCAL_CLI || -L $LOCAL_CLI ]]; then
+        if [[ -L $LOCAL_CLI || ! -f $LOCAL_CLI ]] || ! grep -Fxq "$marker" "$LOCAL_CLI"; then
+            die "$LOCAL_CLI уже занят. Чужую команду не заменяю."
+        fi
+    fi
+    [[ -f ${BASH_SOURCE[0]} ]] || die 'Запустите --only cli из локального файла install.sh.'
+    (umask 022; mkdir -p /usr/local/bin)
+    target=$(mktemp /usr/local/bin/.remnainstall.XXXXXXXX)
+    trap 'rm -f -- "$target"' EXIT
+    cat "${BASH_SOURCE[0]}" > "$target"
+    grep -Fxq '# End of remna-install' "$target" || die 'Неполная копия установщика.'
+    bash -n "$target"
+    chmod 755 "$target"
+    mv -fT "$target" "$LOCAL_CLI"
+    ok 'Локальное управление: remnainstall · проверка: remnainstall --check'
+)
+
+menu_items() {
+    local i=1 item
+    for item in "$@"; do
+        printf '  %s%2d%s  %s\n' "$UI_MINT" "$i" "$UI_RESET" "$item"
+        ((i+=1))
+    done
+}
+
+menu_run() {
+    # A failed action must not exit the menu or disable errexit in the installer.
+    if ! bash "$LOCAL_CLI" "$@"; then warn 'Действие не завершено. Проверьте сообщение выше.'; fi
+}
+
+menu_confirm() {
+    local confirmed=''
+    choose confirmed "$1" нет
+    ((confirmed))
+}
+
+menu_network() {
+    local action value prefix gateway
+    local -a args
+    menu_items 'Публикации Docker / host (без nginx)' 'Перейти с одного IPv4 на два' \
+        'Маршрутизация двух карт' 'Системный DNS'
+    prompt action 'Сеть (0 — назад)' 0
+    case $action in
+        0) return ;;
+        1)
+            log 'Нужен весь список. local:27443/tcp — для Caddy; host — сеть VPS; none — только API.'
+            prompt value 'Новые публикации Xray (0 — отмена)' 0
+            [[ $value != 0 ]] || return 0
+            menu_confirm 'Изменить публикации? При смене пересоздаётся нода, соединения прервутся' || return 0
+            menu_run --only ports --inbound-ports "$value" ;;
+        2|3)
+            if [[ $action == 2 ]]; then
+                prompt value 'Новый клиентский IPv4 (0 — отмена)' 0
+                [[ $value != 0 ]] || return 0
+                prompt prefix 'Префикс 1–32 (auto — IP уже настроен)' auto
+                args=(--only second-ip --client-ip "$value")
+                if [[ $prefix != auto ]]; then args+=(--client-prefix "$prefix"); fi
+            else
+                args=(--only routing)
+            fi
+            prompt gateway 'Шлюз второй карты (auto — из ОС)' auto
+            if [[ $gateway != auto ]]; then args+=(--client-gateway "$gateway"); fi
+            menu_confirm 'Изменить сеть? Возможен разрыв подключений. Нужен доступ к консоли VPS' || return 0
+            menu_run "${args[@]}" ;;
+        4) menu_confirm 'Проверить и настроить DNS на VPS?' || return 0; menu_run --only dns ;;
+        *) warn 'Выберите пункт сети из списка.' ;;
+    esac
+}
+
+menu_components() {
+    local action value
+    local -a args
+    menu_items 'WARP: регистрация или профиль wgcf' 'Psiphon: установить или исправить' \
+        'Оптимизация сети и ZRAM' 'Ядро XanMod LTS' 'Журналы ноды' 'Перейти на общий профиль nginx'
+    prompt action 'Компоненты (0 — назад)' 0
+    case $action in
+        0) return ;;
+        1)
+            prompt value 'Файл wgcf (auto — сохранённый WARP или регистрация)' auto
+            args=(--only warp)
+            if [[ $value != auto ]]; then args+=(--warp-profile "$value"); fi
+            log 'https://www.cloudflare.com/application/terms/'
+            menu_confirm 'Настроить WARP и принять условия Cloudflare?' || return 0 ;;
+        2)
+            args=(--only psiphon)
+            if menu_confirm 'Разрешить замену ЧУЖОГО psiphon-out с разрывом его подключений? Обычно нет'; then
+                args+=(--replace-psiphon)
+            fi
+            menu_confirm 'Установить или исправить Psiphon?' || return 0 ;;
+        3)
+            args=(--only optimize)
+            if menu_confirm 'Включить ZRAM, если подходит VPS?'; then args+=(--zram); else args+=(--no-zram); fi
+            menu_confirm 'Применить оптимизацию? Изменение лимитов пересоздаст контейнер' || return 0 ;;
+        4)
+            args=(--only xanmod)
+            menu_confirm 'Установить XanMod LTS? Нужны снимок VPS и аварийная консоль' || return 0 ;;
+        5|6)
+            if [[ $action == 5 ]]; then args=(--only logs); else args=(--only profile); fi
+            menu_confirm 'Применить изменения? Пересоздание контейнера прервёт подключения' || return 0 ;;
+        *) warn 'Выберите компонент из списка.'; return ;;
+    esac
+    menu_run "${args[@]}"
+}
+
+menu_preview() (
+    MODE=render
+    load_settings "$STATE_DIR/settings.conf"
+    validate_settings
+    render_all "$1"
+    ok "Базовые конфиги без дополнений: $1"
+)
+
+menu_installer() {
+    local action value
+    menu_items 'Обновить образ RemnaNode' 'Откатить образ' 'Собрать конфиги из настроек ноды' \
+        'Повторить мастер установки' 'Справка по CLI'
+    prompt action 'Установка (0 — назад)' 0
+    case $action in
+        0) return ;;
+        1)
+            prompt value 'Версия X.Y.Z, sha256:… или latest' latest
+            if [[ $value == latest ]]; then menu_run --only update; else menu_run --only update --node-version "$value"; fi ;;
+        2) menu_run --only rollback ;;
+        3)
+            prompt value 'Новый каталог для предпросмотра (0 — отмена)' 0
+            [[ $value != 0 ]] || return 0
+            [[ ! -e $value && ! -L $value ]] || { warn 'Нужен новый каталог.'; return; }
+            menu_preview "$value" ;;
+        4)
+            menu_confirm 'Повторить установку с сохранёнными параметрами? Возможен перезапуск служб' || return 0
+            menu_run --install ;;
+        5) menu_run --help ;;
+        *) warn 'Выберите пункт установки из списка.' ;;
+    esac
+}
+
+menu_header() (
+    local layout
+    load_settings "$STATE_DIR/settings.conf"
+    validate_settings
+    if ((WS)); then layout='nginx · 443/tcp'; else layout="Xray · $INBOUND_PORTS"; fi
+    printf '\n  %s%s%s  /  %s  /  %s\n\n' "$UI_BOLD" "$NAME" "$UI_RESET" "$NETWORK_MODE" "$layout"
+    menu_items 'Сводка ноды' 'Проверить ноду' 'Шейпер · лимиты, белый список, внешние порты' \
+        'Сеть · публикации Docker, IP, маршруты, DNS' 'Компоненты · WARP, Psiphon, система, логи' \
+        'Установка · обновление, откат, конфиги, справка'
+    if ((WS)); then
+        printf '  %s 7%s  Проверить TCP/TLS\n  %s 8%s  Показать базовый профиль Xray\n' "$UI_MINT" "$UI_RESET" "$UI_MINT" "$UI_RESET"
+    fi
+    printf '  %s 0%s  Выход\n\n' "$UI_MINT" "$UI_RESET"
+)
+
+management_menu() {
+    local action
+    [[ $EUID == 0 ]] || die 'запустите remnainstall от root'
+    [[ -t 1 ]] || die 'Для меню нужен терминал. Для команд используйте remnainstall --help.'
+    banner
+    # The menu holds no lock. Each action loads current state in its own process.
+    while :; do
+        menu_header
+        prompt action 'Выберите действие' 0
+        case $action in
+            0) return ;;
+            1) menu_run --summary ;;
+            2) menu_run --check ;;
+            3) menu_run --only shaper ;;
+            4) menu_network ;;
+            5) menu_components ;;
+            6) menu_installer ;;
+            7) menu_run --check-tcp ;;
+            8) menu_run --profile ;;
+            *) warn 'Выберите номер из списка.' ;;
+        esac
+    done
+}
+
 install_node() {
     open_session
+    if [[ $ONLY == cli ]]; then PHASE=cli; install_cli; return; fi
     if [[ $MODE == check ]]; then check_node; return; fi
     if [[ $MODE == check-tcp ]]; then check_tcp; return; fi
     if [[ $ONLY == logs || $ONLY == profile ]]; then upgrade_node; return; fi
     if [[ $ONLY == update || $ONLY == rollback ]]; then PHASE=$ONLY; update_node_image; return; fi
     if [[ $ONLY == shaper ]]; then
         PHASE=shaper
-        if [[ -z $LIMIT ]]; then prompt_shaper; fi
-        configure_shaper
+        if [[ -z $LIMIT$WHITELIST$SHAPER_PORTS ]]; then prompt_shaper; fi
+        if [[ -n $LIMIT$WHITELIST$SHAPER_PORTS ]]; then configure_shaper; fi
         return
     fi
     if [[ $ONLY == ports ]]; then PHASE=ports; change_ports; return; fi
@@ -4739,6 +5156,7 @@ UNIT
     install_dependencies
     if [[ $MODE == install ]]; then install_core; fi
     run_components
+    if [[ $MODE == install ]]; then PHASE=cli; install_cli; fi
     finish_install
 }
 
@@ -4746,6 +5164,15 @@ main() {
     if ((BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4))) &&
         [[ ${1:-} != --help && ${1:-} != -h ]]; then
         die 'в этой версии Bash доступна только справка (--help). Запускайте установку на VPS с Debian 12/13 или Ubuntu 22.04+ amd64 (Bash 4.4+).'
+    fi
+    if [[ ${0##*/} == remnainstall && $# == 0 ]]; then
+        init_ui
+        management_menu
+        return
+    fi
+    if [[ ${1:-} == --install ]]; then
+        (($# == 1)) || die '--install запускает мастер без дополнительных параметров'
+        shift
     fi
     parse_args "$@"
     init_ui
@@ -4777,6 +5204,7 @@ main() {
             [[ ! -e $RENDER_DIR && ! -L $RENDER_DIR ]] || die '--render требует новую папку, чтобы не перезаписать файлы'
             collect_settings
             validate_settings
+            if [[ -n $LIMIT ]]; then select_shaper_ports; fi
             if [[ -n $SOCKS_GATEWAY ]]; then validate_gateway "$SOCKS_GATEWAY"; fi
             if [[ -n $WARP_PROFILE ]]; then
                 WORK_DIR=$(mktemp -d)
@@ -4795,3 +5223,4 @@ if [[ ${BASH_SOURCE[0]:-$0} == "$0" ]]; then
     trap 'on_error "$LINENO"' ERR
     main "$@"
 fi
+# End of remna-install

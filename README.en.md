@@ -147,6 +147,21 @@ If the manager cannot be configured safely, the script keeps working DNS and war
 
 ## Usage
 
+### Managing an installed node
+
+Run **`remnainstall`** as `root` after installation. The numbered menu uses the local copy at `/usr/local/bin/remnainstall`. Choose the report, diagnostics, shaper, networking, components or installation and updates. With nginx you can also test TCP/TLS and print the base profile. `0` goes back or exits. The idle menu does not hold the installer lock.
+
+On an **existing node**, add the command once. Use the same command later to upgrade the installer itself:
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/nellex/remna-install/main/install.sh) --only cli
+remnainstall
+```
+
+`--only cli` copies the version you ran, without restarting the container or updating its image. No automatic updates. If you already downloaded the script, use `bash install.sh --only cli`. All previous options work directly, e.g. `remnainstall --check`, `remnainstall --only update` (node image), `remnainstall --only shaper`. Use `remnainstall --install` to run the installation wizard again. `bash install.sh` without options still starts that wizard.
+
+### Diagnostics
+
 After applying your profile, run diagnostics on the same VPS:
 
 ```bash
@@ -224,12 +239,40 @@ bash <(curl -fsSL https://raw.githubusercontent.com/nellex/remna-install/main/in
 | With `--only shaper` | Action |
 | :--- | :--- |
 | `--limit status` | Show the saved policy and verify the service and both `tc` filters. |
-| `--limit off` | Remove the limits and disable startup. Do this before changing IPs or ports, then reapply the limits. |
+| `--limit off` | Remove limits and disable startup. Do this before changing IPs or Docker bindings, then reapply limits and external ports. Exemptions are kept. |
+| `--shaper-ports 443/tcp,443/udp` | Replace the external ports while keeping the active rates, quota and penalty. |
+| `--shaper-ports auto` | Restore defaults: `443/tcp` with nginx, otherwise public Docker bindings. |
+
+#### Caddy and external ports
+
+Choose **Шейпер → Изменить лимит и квоту** in the menu. For Caddy on `443/tcp` forwarding to `local:27443/tcp`, enter **`443/tcp`**, not `27443/tcp`. Equivalent CLI:
+
+```bash
+remnainstall --only shaper --limit 100/30 --shaper-ports 443/tcp
+```
+
+`--shaper-ports` sets the **full** list of `port/tcp` and `port/udp` pairs on the client IPv4 (B in `dual`). It does not open ports or change Docker, profiles or firewall rules. The limit covers all traffic on the selected ports, including other websites. Add `443/udp` for HTTP/3. With no public bindings (`none`, `local:` only or `host`), specify ports explicitly. Rate changes keep this list. Changing the shaper ports does not require `off`. You can also pass the option with `--limit` at install time or with `--render`.
+
+#### Shaper whitelist
+
+Under **Шейпер**, list exemptions, add or remove an IP or subnet, or clear the list. CLI equivalents:
+
+```bash
+remnainstall --only shaper --whitelist add 192.0.2.15
+remnainstall --only shaper --whitelist add 198.51.100.0/24
+remnainstall --only shaper --whitelist list
+remnainstall --only shaper --whitelist remove 192.0.2.15
+remnainstall --only shaper --whitelist clear
+```
+
+Exemptions **skip both rate limits and quotas in both directions**. They do not grant access. Use an IPv4 visible to the VPS or a network address with a `/1`–`/32` prefix. Behind NAT or a CDN every client sharing this IP is exempt. `remove` deletes an exact entry, not a hole in a wider subnet. CLI `clear` deletes all entries without prompting.
+
+The list persists in `/opt/remna-install/shaper-whitelist` and can be prepared before enabling shaping. Edits apply live without restarting RemnaNode or resetting other clients’ counters. On legacy installations the first edit upgrades both filters once, resetting their counters but keeping rates and quota. `--limit status` verifies both directions and shows the entry count after the upgrade.
 
 <details>
 <summary><strong>How does shaping work and what survives a reboot?</strong></summary>
 
-- With nginx, the limit covers all `443/tcp` traffic on the client IPv4, including the website. Without nginx it covers only the TCP/UDP bindings in `--inbound-ports`. Publish client ports first on API-only nodes.
+- The shaper matches the external port before proxying. `auto` excludes loopback `local:` bindings.
 - On the client IPv4 Ethernet interface, `remna-shaper` loads two `clsact` eBPF filters at priority `47831`. The kernel must support `cls_bpf`. Enabling the feature installs `clang`, `libbpf-dev` and `linux-libc-dev` if needed. It never replaces the root queue or enables unprivileged BPF.
 - With active `fq`, downloads are paced using EDT. Without `fq`, and always on upload, excess packets are dropped. Application throughput depends on overhead, batching and losses.
 - Use integers: speeds in Mbit/s (1–100000), volume in MiB (1–1000000), time in seconds (1–86400). The reduced rate must be below both base rates. Quotas include packet headers. Windows start with the first packet and do not slide.
@@ -258,7 +301,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/nellex/remna-install/main/in
 > [!WARNING]
 > Host networking removes Docker's network isolation. Omitting `listen` or using `0.0.0.0` or `::` can expose an inbound to the internet **bypassing Caddy**. Migration refuses these bindings on a running Xray. This is not a permanent filter: review future profiles before applying them. Do not change a shared bridge profile to loopback; use `local:` or a separate profile.
 
-For direct public access after switching to host, use the client IPv4 or `"listen": "env:REMNA_CLIENT_IP"` (B in `dual`). This IP is not available inside bridge containers. Use the variable instead of a fixed address when migrating to a second IP. Avoid the API port, `1080` with Psiphon, and other services' ports. Use `ss -lntup` and `--check`, not `docker port`. The shaper does not support dynamic host ports. To return to bridge, first switch to `none` with loopback inbounds, then restore the bridge `listen` setting and publish the required ports.
+For direct public access after switching to host, use the client IPv4 or `"listen": "env:REMNA_CLIENT_IP"` (B in `dual`). This IP is not available inside bridge containers. Use the variable instead of a fixed address when migrating to a second IP. Avoid the API port, `1080` with Psiphon, and other services' ports. Use `ss -lntup` and `--check`, not `docker port`. Specify `--shaper-ports` explicitly and update the list when inbounds change. To return to bridge, first switch to `none` with loopback inbounds, then restore the bridge `listen` setting and publish the required ports.
 
 **Public Docker bridge ports:** supply the entire list, including any `local:` entries you want to keep:
 
