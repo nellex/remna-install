@@ -169,7 +169,7 @@ SECRET_KEY и ссылка VLESS видны при вводе. Не включа
                          В single префикс берётся по IP A на интерфейсе
   --interface eth0       интерфейс IP A; обычно определяется автоматически
                          IP B на другой карте должен быть уже назначен в ОС
-  --configure-routing    разрешить настройку маршрутов двух карт без вопроса (также с --only second-ip)
+  --configure-routing    разрешить настройку маршрутов двух карт без вопроса (также second-ip/replace-ip)
   --client-gateway IP    шлюз второй карты, если он не указан провайдером в системе
   --ws-domain DOMAIN     домен WebSocket, A-запись на публичный IPv4 (IP B или единый в single)
   --tcp-domain DOMAIN    отдельный домен TCP/TLS, A-запись на тот же публичный IPv4
@@ -217,7 +217,7 @@ SECRET_KEY и ссылка VLESS видны при вводе. Не включа
   --no-warp, --no-psiphon, --no-optimize, --no-zram, --no-xanmod
                          пропустить этап, уже установленные компоненты не удалять
   --only ЭТАП            на установленной ноде: profile, logs, warp, psiphon, optimize, xanmod,
-                         ports, second-ip, routing, dns, shaper, update, rollback, cli
+                         ports, second-ip, replace-ip, routing, dns, shaper, update, rollback, cli
                          cli: установить локальную команду из этой копии, не меняя ноду
                          shaper: мастер или --limit DL/UL [--quota MiB/SEC --penalty Mbps/SEC];
                          --limit status — проверить, --limit off — снять ограничение
@@ -236,6 +236,10 @@ SECRET_KEY и ссылка VLESS видны при вводе. Не включа
                          нужны --client-ip IP и (если IP ещё не настроен) --client-prefix N;
                          с nginx сначала направьте оба домена на IP B; с --no-ws
                          перенос опубликованных портов пересоздаёт контейнер
+                         replace-ip: заменить входящий B в dual, сохранив A и политику шейпера.
+                         --client-ip IP [--client-prefix N], по SSH подключайтесь к A.
+                         Старый адрес и DNS не удаляются. После проверки переключите DNS.
+                         Публичные порты Docker и host: разрыв соединений при пересоздании.
                          (--only warp принимает те же условия, что --warp)
 
 С nginx клиентские порты 80/443 фиксированы. Без него входы и TLS задаёт профиль панели.
@@ -332,7 +336,7 @@ parse_args() {
         if [[ -n $LIMIT$QUOTA$PENALTY || $ONLY != shaper ]]; then valid_shaper || die "$SHAPER_RULE"; fi
     fi
     if [[ -n $ROUTING$CLIENT_GATEWAY ]]; then
-        [[ $MODE == install || $ONLY == routing || $ONLY == second-ip ]] || die 'маршрутизация доступна при установке и с --only routing или second-ip'
+        [[ $MODE == install || $ONLY == routing || $ONLY == second-ip || $ONLY == replace-ip ]] || die 'маршрутизация доступна при установке и с --only routing, second-ip или replace-ip'
         [[ -z $CLIENT_GATEWAY ]] || valid_node_ip "$CLIENT_GATEWAY" || die 'некорректный --client-gateway'
     fi
     if [[ $MODE != install && $MODE != render ]]; then
@@ -344,9 +348,12 @@ parse_args() {
         elif [[ -n $INBOUND_PORTS ]]; then
             die '--inbound-ports доступен при установке, с --render или --only ports'
         fi
-        if [[ $MODE == only && $ONLY == second-ip ]]; then
+        if [[ $ONLY == second-ip || $ONLY == replace-ip ]]; then
             [[ -z $NETWORK_MODE$NAME$MGMT_IP$IFACE$WS_DOMAIN$TCP_DOMAIN$WS_PATH$NODE_PORT$HTTP_PORT$WS_PORT$TCP_PORT$EMAIL$SECRET_FILE ]] ||
-                die '--only second-ip принимает только параметры IP B и маршрутизации'
+                die "--only $ONLY принимает только параметры IP B и маршрутизации"
+            [[ -n $CLIENT_IP ]] || die "--only $ONLY требует --client-ip IP B"
+            SECOND_IP=$CLIENT_IP SECOND_PREFIX=$CLIENT_PREFIX
+            CLIENT_IP='' CLIENT_PREFIX=''
         else
             [[ -z $NETWORK_MODE$NAME$MGMT_IP$CLIENT_IP$CLIENT_PREFIX$IFACE$WS_DOMAIN$TCP_DOMAIN$WS_PATH$NODE_PORT$HTTP_PORT$EMAIL$SECRET_FILE &&
                 ( $MODE == profile || -z $WS_PORT$TCP_PORT ) ]] ||
@@ -360,10 +367,9 @@ parse_args() {
             case $ONLY in
                 warp) WARP=1 ;; psiphon) PSIPHON=1 ;; optimize) OPTIMIZE=1 ;; xanmod) XANMOD=1 ;;
                 routing) ROUTING=1 ;;
-                logs|profile|ports|second-ip|dns|shaper|update|rollback|cli) ;;
-                *) die '--only: profile, logs, ports, warp, psiphon, optimize, xanmod, second-ip, routing, dns, shaper, update, rollback или cli' ;;
+                logs|profile|ports|second-ip|replace-ip|dns|shaper|update|rollback|cli) ;;
+                *) die '--only: profile, logs, ports, warp, psiphon, optimize, xanmod, second-ip, replace-ip, routing, dns, shaper, update, rollback или cli' ;;
             esac
-            if [[ $ONLY == second-ip && -z $CLIENT_IP ]]; then die '--only second-ip требует --client-ip IP B'; fi
         fi
     fi
     if [[ -n $WARP_PROFILE ]]; then
@@ -382,12 +388,6 @@ parse_args() {
         [[ $PSIPHON != 1 || -n $SOCKS_GATEWAY ]] || die 'для --render с Docker bridge нужен --psiphon-gateway IP'
         [[ $PSIPHON != 0 || -z $SOCKS_GATEWAY ]] || die '--no-psiphon несовместим с --psiphon-gateway'
         TUNED=${OPTIMIZE:-0}
-    fi
-    if [[ $MODE == only && $ONLY == second-ip ]]; then
-        SECOND_IP=$CLIENT_IP
-        SECOND_PREFIX=$CLIENT_PREFIX
-        CLIENT_IP=''
-        CLIENT_PREFIX=''
     fi
 }
 
@@ -726,13 +726,14 @@ valid_domain() {
 # A keeps its main default. B's source rule precedes the destination rule
 # keeping host and forwarded traffic to B's prefix on the management path.
 routing_plan() {
-    python3 -I - "$1" "$IFACE" "$MGMT_IP" "$CLIENT_IFACE" "$CLIENT_IP/$CLIENT_PREFIX" "$CLIENT_GATEWAY" "$ROUTE_BACKUP" <<'PY'
+    python3 -I - "$1" "$IFACE" "$MGMT_IP" "$CLIENT_IFACE" "$CLIENT_IP/$CLIENT_PREFIX" "$CLIENT_GATEWAY" "$ROUTE_BACKUP" "${2:-}" <<'PY'
 import ipaddress, json, re, shlex, shutil, subprocess, sys
 from pathlib import Path
 
-mode, a, addr, b, client, explicit, backup = sys.argv[1:]
+mode, a, addr, b, client, explicit, backup, previous = sys.argv[1:]
 work = Path(backup)
 B = ipaddress.IPv4Interface(client)
+old = ipaddress.IPv4Interface(previous) if previous else None
 
 def require(ok, message):
     if not ok:
@@ -759,7 +760,8 @@ require(len(primary) == 1 and len(secondary) <= 1 and len(defaults) == 1 + len(s
 if mode == 'check':
     require(not secondary, f'лишний default через {b}')
     targets = ['1.1.1.1', '8.8.8.8']
-    peer = next((x for x in B.network.hosts() if x not in (A.ip, B.ip)), None)
+    local_ips = {i['local'] for link in links for i in link['addr_info']}
+    peer = next((x for x in B.network.hosts() if str(x) not in local_ips), None)
     if peer is not None:
         targets.append(str(peer))
     for target in targets:
@@ -784,16 +786,103 @@ require(not secondary or secondary[0].get('protocol') in (None, 'boot', 'static'
 require(not secondary or secondary[0].get('gateway'), 'нет IPv4 шлюза B')
 require(not secondary or set(secondary[0]) <= {'dst','gateway','dev','protocol','prefsrc','metric','flags'} and
         not set(secondary[0].get('flags',[])) - {'onlink'}, 'нестандартный маршрут B, настройте маршруты вручную')
-# Never overwrite an existing table, rule or manager-specific routing policy.
-reserved = {'1058', '1050'} if peer_needed else {'1058'}
-for rule in ip('rule', 'show'):
-    require(rule.get('priority') not in ({1058, 1060} if peer_needed else {1058}) and str(rule.get('table')) not in reserved,
-            'нужные приоритеты или таблицы уже заняты, проверьте ip -4 rule')
-for r in ip('route', 'show', 'table', 'all'):
-    require(str(r.get('table')) not in reserved, 'таблица маршрутов занята')
+# Only migrate a policy we installed and can still identify exactly on disk
+# and in the kernel. A provider's working policy needs no changes here.
+reserved = {'1058', '1050'} if peer_needed or (old and old.network.prefixlen < 32) else {'1058'}
+rules = ip('rule', 'show')
+routes_live = ip('route', 'show', 'table', 'all')
+def managed_config(path):
+    if path.is_symlink():
+        return False
+    current = path.read_bytes()
+    for saved in work.parent.glob('routing-*/confirmed'):
+        staged = saved.parent/'stage'/path.relative_to('/')
+        if staged.is_file() and staged.read_bytes() == current:
+            return True
+    return False
+
+if old:
+    default = [r for r in routes_live if str(r.get('table')) == '1058' and r.get('dst') == 'default' and r.get('dev') == b]
+    require(len(default) == 1 and default[0].get('gateway'), 'нужен действующий управляемый шлюз B в таблице 1058')
+    old_gateway = default[0]['gateway']
+    if not explicit and not secondary:
+        require(old.network == B.network or ipaddress.IPv4Address(old_gateway) in B.network,
+                'для нового адреса вне прежней подсети подтвердите шлюз через --client-gateway')
+        explicit = old_gateway
+else:
+    for rule in rules:
+        require(rule.get('priority') not in ({1058, 1060} if peer_needed else {1058}) and str(rule.get('table')) not in reserved,
+                'нужные приоритеты или таблицы уже заняты, проверьте ip -4 rule')
+    for r in routes_live:
+        require(str(r.get('table')) not in reserved, 'таблица маршрутов занята')
 for f in [Path('/etc/iproute2/rt_tables'), Path('/usr/lib/iproute2/rt_tables'), *Path('/etc/iproute2/rt_tables.d').glob('*.conf')]:
     if f.is_file():
         require(not any(line.split()[0] in reserved for line in f.read_text().splitlines() if line.strip()), f'номер таблицы занят в {f}')
+
+# Construct the same plan for the old and new address. Only their difference
+# may be applied, so the management default and shared routes stay in place.
+def plan(address, gateway):
+    result, cards = [], {}
+    prefix = address.network
+    for dev, table, priority, selector, target in [(b, 1058, 1058, 'from', str(address.ip)+'/32'),
+                                                   (a, 1050, 1060, 'to', str(prefix))]:
+        if dev == a and prefix.prefixlen == 32:
+            continue
+        routes = []
+        if prefix.prefixlen < 32:
+            if dev == a and A.network != prefix:
+                require(primary[0].get('gateway'), 'нужен шлюз IP A для разных подсетей')
+                routes.append({'to':target, 'via':primary[0]['gateway'], 'on-link':True, 'table':table})
+            else:
+                routes.append({'to':str(prefix), 'scope':'link', 'table':table})
+        if dev == b:
+            routes.append({'to':'default', 'via':str(gateway), 'on-link':True, 'table':table})
+        for route in routes:
+            spec = [route['to'], 'dev', dev, 'table', str(table)]
+            spec += ['via',route['via'],'onlink'] if 'via' in route else ['scope','link']
+            result.append(('route',spec))
+        result.append(('rule',['priority',str(priority),selector,target,'lookup',str(table)]))
+        cards[dev] = (routes, [{selector:target, 'table':table, 'priority':priority}])
+    return result, cards
+
+def ifup_block(address, items):
+    lines = [f'iface {b} inet manual', f'    pre-up ip link set dev {b} up', f'    up ip -4 address replace {address} brd + dev {b}']
+    for kind, args in items:
+        if kind == 'route':
+            lines.append('    up ip -4 route replace '+' '.join(args))
+        else:
+            lines.append(f"    up ip -4 rule show priority {args[1]} | grep -Eq 'lookup {args[-1]}[[:space:]]*$' || ip -4 rule add "+' '.join(args))
+    for kind, args in reversed(items):
+        lines.append(f'    down ip -4 {kind} del '+ ' '.join(args)+' || true')
+    lines.append(f'    down ip -4 address del {address} dev {b} || true')
+    return '\n'.join(lines)
+
+prior = []
+if old:
+    prior, old_cards = plan(old, old_gateway)
+    active_rules = []
+    for r in rules:
+        if r.get('priority') == 1059 and r.get('fwmark') in ('0x524d4e41', 0x524d4e41):
+            continue  # checked separately by the managed Docker reply policy
+        if r.get('priority') not in (1058,1060) and str(r.get('table')) not in reserved:
+            continue
+        selector = 'to' if 'dst' in r else 'from'
+        target = r.get('dst', r.get('src'))
+        length = 'dstlen' if selector == 'to' else 'srclen'
+        require(set(r) <= {'priority','src','dst','table','protocol','flags',length} and not r.get('flags') and
+                target not in (None, 'all') and (selector != 'to' or r.get('src','all') == 'all'), 'нестандартное правило IP B')
+        if length in r:
+            target = f'{target}/{r[length]}'
+        active_rules.append(('rule',['priority',str(r['priority']),selector,str(ipaddress.IPv4Network(target)), 'lookup',str(r.get('table'))]))
+    for r in routes_live:
+        if str(r.get('table')) not in reserved:
+            continue
+        require(set(r) <= {'dst','table','gateway','dev','scope','protocol','flags'} and not set(r.get('flags',[])) - {'onlink'},
+                'нестандартный маршрут в таблице B')
+        spec = [r['dst'],'dev',r['dev'],'table',str(r['table'])]
+        spec += ['via',r['gateway'],'onlink'] if 'gateway' in r else ['scope',r.get('scope')]
+        active_rules.append(('route',spec))
+    require(sorted(active_rules) == sorted(prior), 'действующие таблицы или правила B изменены вручную')
 
 # Accept static, unambiguous declarations only. Never infer a gateway by
 # manufacturing a .1 address or reconfigure an interface with DHCP.
@@ -807,6 +896,7 @@ if netplan:
     require(len(sources) == 1 and not sources[0].is_symlink() and not list(Path('/run/netplan').glob('*.yaml')),
             'нужен один обычный файл Netplan в /etc/netplan')
     config = sources[0]
+    require(not old or managed_config(config), 'файл Netplan не совпадает с сохранённым')
     original_text = config.read_text()
     doc = yaml.safe_load(original_text)
     network = doc['network']
@@ -814,6 +904,16 @@ if netplan:
         matches = [v for key, v in network.get('ethernets', {}).items() if v.get('set-name', key) == dev]
         require(len(matches) == 1, f'неоднозначная карта {dev} в Netplan')
         c = matches[0]
+        if old:
+            prior_routes, policy = old_cards.get(dev, ([], []))
+            require(c.get('routing-policy', []) == policy, f'изменены правила {dev} в Netplan')
+            c.pop('routing-policy', None)
+            for route in prior_routes:
+                require(route in c.get('routes', []), f'изменены маршруты {dev} в Netplan')
+                c['routes'].remove(route)
+            if dev == b:
+                require(str(old) in c['addresses'] and str(B) not in c['addresses'], 'неоднозначные адреса B в Netplan')
+                c['addresses'][c['addresses'].index(str(old))] = str(B)
         require(c.get('renderer', network.get('renderer', 'networkd')) == 'networkd' and not c.get('dhcp4') and
                 str(address) in c.get('addresses', []) and not c.get('routing-policy'), f'нужен статический {address} на {dev} без routing-policy')
         return c
@@ -851,21 +951,26 @@ else:
     require(len(stanzas) == 1, f'не найден единственный iface {b} inet static')
     config, text, m, end = stanzas[0]
     original_text = text
-    require(m[1] == 'static' and not config.is_symlink(), 'ожидался статический ifupdown без ссылок')
-    opts = {}
-    for line in text[m.end():end].splitlines():
-        fields = line.split()
-        if not fields or fields[0].startswith('#'):
-            continue
-        require(len(fields)==2 and fields[0] in ('address','gateway','netmask','broadcast','metric') and fields[0] not in opts,
-                f'нестандартные настройки {b} в {config}, файл не изменён')
-        opts[fields[0]] = fields[1]
-    cidr = opts.get('address', '')
-    if '/' not in cidr:
-        cidr += '/' + opts.get('netmask', '32')
-    require(ipaddress.IPv4Interface(cidr) == B and opts.get('broadcast', '+') in ('+',str(B.network.broadcast_address)),
-            f'проверьте адрес и broadcast в {config}')
-    via = opts.get('gateway')
+    if old:
+        require(managed_config(config) and text[m.start():end].strip() == ifup_block(old, prior),
+                'не совпадает управляемая секция ifupdown карты B')
+        via = None
+    else:
+        require(m[1] == 'static' and not config.is_symlink(), 'ожидался статический ifupdown без ссылок')
+        opts = {}
+        for line in text[m.end():end].splitlines():
+            fields = line.split()
+            if not fields or fields[0].startswith('#'):
+                continue
+            require(len(fields)==2 and fields[0] in ('address','gateway','netmask','broadcast','metric') and fields[0] not in opts,
+                    f'нестандартные настройки {b} в {config}, файл не изменён')
+            opts[fields[0]] = fields[1]
+        cidr = opts.get('address', '')
+        if '/' not in cidr:
+            cidr += '/' + opts.get('netmask', '32')
+        require(ipaddress.IPv4Interface(cidr) == B and opts.get('broadcast', '+') in ('+',str(B.network.broadcast_address)),
+                f'проверьте адрес и broadcast в {config}')
+        via = opts.get('gateway')
 
 active = secondary[0]['gateway'] if secondary else None
 choices = {str(x) for x in (explicit, via, active) if x}
@@ -876,32 +981,12 @@ gw = ipaddress.IPv4Address(gateway)
 require(gw not in (A.ip,B.ip) and not (gw.is_multicast or gw.is_unspecified or gw.is_loopback) and
         (gw in B.network or active or explicit), 'неподходящий шлюз IP B; для on-link укажите --client-gateway')
 
-# One route plan drives both the live changes and the persistent configuration.
-changes = []
-for dev, table, priority, selector, target in [(b, 1058, 1058, 'from', str(B.ip)+'/32'),
-                                               (a, 1050, 1060, 'to', str(B.network))]:
-    if dev == a and not peer_needed:
-        continue
-    routes = []
-    if peer_needed:
-        # Do not let the directly connected B prefix attract host or Docker
-        # traffic. With different LANs reach B's neighbours through A's gateway.
-        if dev == a and not shared:
-            require(primary[0].get('gateway'), 'нужен шлюз IP A для разных подсетей')
-            routes.append({'to':target, 'via':primary[0]['gateway'], 'on-link':True, 'table':table})
-        else:
-            routes.append({'to':str(B.network), 'scope':'link', 'table':table})
-    if dev == b:
-        routes.append({'to':'default', 'via':str(gw), 'on-link':True, 'table':table})
-    for route in routes:
-        spec = [route['to'], 'dev', dev, 'table', str(table)]
-        spec += ['via',route['via'],'onlink'] if 'via' in route else ['scope','link']
-        changes.append(('route',spec))
-    changes.append(('rule',['priority',str(priority),selector,target,'lookup',str(table)]))
-    if netplan:
+changes, cards = plan(B, gw)
+if netplan:
+    for dev, (routes, policy) in cards.items():
         c = cb if dev == b else ca
         c.setdefault('routes', []).extend(routes)
-        c['routing-policy'] = [{selector:target, 'table':table, 'priority':priority}]
+        c['routing-policy'] = policy
 
 candidate = work/'stage'/config.relative_to('/')
 candidate.parent.mkdir(parents=True)
@@ -909,18 +994,7 @@ if netplan:
     candidate.write_text(yaml.safe_dump(doc, sort_keys=False))
     subprocess.run(['netplan','generate','--root-dir',str(work/'stage')],check=True)
 else:
-    # ifupdown may have added the address but failed on the duplicate gateway.
-    # A manual stanza with replace allows ifup to finish without an ifdown.
-    lines = [f'iface {b} inet manual', f'    pre-up ip link set dev {b} up', f'    up ip -4 address replace {B} brd + dev {b}']
-    for kind, args in changes:
-        if kind == 'route':
-            lines.append('    up ip -4 route replace '+' '.join(args))
-        else:
-            lines.append(f"    up ip -4 rule show priority {args[1]} | grep -Eq 'lookup {args[-1]}[[:space:]]*$' || ip -4 rule add "+' '.join(args))
-    for kind, args in reversed(changes):
-        lines.append(f'    down ip -4 {kind} del '+ ' '.join(args)+' || true')
-    lines.append(f'    down ip -4 address del {B} dev {b} || true')
-    candidate.write_text(text[:m.start()].rstrip()+'\n\n'+'\n'.join(lines)+'\n\n'+text[end:])
+    candidate.write_text(text[:m.start()].rstrip()+'\n\n'+ifup_block(B, changes)+'\n\n'+text[end:])
     subprocess.run(['ifup','--no-act','--force','-i',str(candidate),b],check=True,stdout=subprocess.DEVNULL)
 
 operations = []
@@ -968,8 +1042,12 @@ if shared:
             operation(['sysctl','-q','-w',f'{name}={value}'], ['sysctl','-q','-w',f'{name}={old}'])
     arp.write_text(''.join(values))
     stage(Path('/etc/sysctl.d/99-remna-dual-arp.conf'),arp,'644')
+for kind, args in reversed(prior):
+    if (kind, args) not in changes:
+        operation(['ip','-4',kind,'del',*args],['ip','-4',kind,'add',*args])
 for kind, args in changes:
-    operation(['ip','-4',kind,'add',*args],['ip','-4',kind,'del',*args])
+    if (kind, args) not in prior:
+        operation(['ip','-4',kind,'add',*args],['ip','-4',kind,'del',*args])
 if secondary:
     spec = ['default','via',str(gw),'dev',b]
     if 'protocol' in secondary[0]:
@@ -1042,14 +1120,19 @@ configure_routing() {
         return 0
     fi
     PHASE=routing
-    if routing_plan check; then return 0; fi
+    if routing_plan check; then
+        if [[ $ONLY == replace-ip && ${address_added:-0} == 1 ]]; then
+            die 'Адрес на отдельной карте с готовой маршрутизацией должен быть закреплён в ОС. Сохраните его у провайдера и повторите.'
+        fi
+        return 0
+    fi
     read -r _ _ local_ip _ <<< "${SSH_CONNECTION:-}"
     [[ -z $local_ip || $local_ip == "$MGMT_IP" ]] || die 'подключитесь по SSH к IP A или используйте консоль хостера'
     warn "Сетевые настройки изменятся: IP A $MGMT_IP на $IFACE, IP B $CLIENT_IP на $CLIENT_IFACE. Нужна консоль хостера. Для 50-cloud-init отключается перезапись сети."
     choose ROUTING 'Настроить маршрутизацию двух карт?' нет
     [[ $ROUTING == 1 ]] || die 'настройте маршруты вручную или повторите с --configure-routing'
     ROUTE_BACKUP=$(mktemp -d "$STATE_DIR/routing-XXXXXXXX")
-    routing_plan prepare
+    routing_plan prepare "${1:-}"
     cat > "$ROUTE_BACKUP/rollback.sh" <<'SH'
 #!/bin/bash
 set -eu
@@ -1845,9 +1928,26 @@ load_shaper_limit() {
     if [[ $LIMIT == off || $LIMIT == status ]] || ! valid_shaper; then die "$SHAPER_RULE"; fi
 }
 
+check_shaper_owner() {
+    shaper_unit > "$WORK_DIR/remna-shaper.service"
+    if [[ -L $SHAPER_UNIT || -L $SHAPER_DIR || ! -f $SHAPER_DIR/policy || ! -f $SHAPER_DIR/control ]] ||
+        ! cmp -s "$WORK_DIR/remna-shaper.service" "$SHAPER_UNIT"; then
+        die 'Служба шейпера изменена вручную. Не перезаписываю её.'
+    fi
+}
+
+build_shaper() {
+    if ! command -v clang >/dev/null || [[ ! -r /usr/include/bpf/bpf_helpers.h || ! -r /usr/include/linux/bpf.h ]]; then
+        ensure_packages clang libbpf-dev linux-libc-dev
+    fi
+    python3 -I "$WORK_DIR/shaper/control" build
+}
+
 configure_shaper() (
-    local unit=remna-shaper.service candidate=$WORK_DIR/shaper backup=$WORK_DIR/old-shaper
-    local previous=0 entries=$WORK_DIR/whitelist
+    # EXIT may run after Bash has unwound the function's locals on errexit.
+    # Keep the rollback state in this subshell, not in its function frame.
+    unit=remna-shaper.service backup=$WORK_DIR/old-shaper previous=0
+    local candidate=$WORK_DIR/shaper entries=$WORK_DIR/whitelist
     if [[ $LIMIT == status ]]; then shaper_status; return; fi
     if [[ -n $WHITELIST ]]; then
         render_shaper_control | python3 -I - edit "$WHITELIST_FILE" "$WHITELIST" "$WHITELIST_ENTRY" > "$entries"
@@ -1856,13 +1956,11 @@ configure_shaper() (
             return
         fi
     fi
-    shaper_unit > "$WORK_DIR/$unit"
     if [[ -e $SHAPER_DIR || -L $SHAPER_DIR || -e $SHAPER_UNIT || -L $SHAPER_UNIT ]]; then
-        if [[ -L $SHAPER_UNIT || -L $SHAPER_DIR || ! -f $SHAPER_DIR/policy || ! -f $SHAPER_DIR/control ]] ||
-            ! cmp -s "$WORK_DIR/$unit" "$SHAPER_UNIT"; then
-            die 'Служба шейпера изменена вручную. Не перезаписываю её.'
-        fi
+        check_shaper_owner
         previous=1
+    else
+        shaper_unit > "$WORK_DIR/$unit"
     fi
     if [[ -n $WHITELIST ]]; then
         if ((!previous)); then
@@ -1892,13 +1990,13 @@ configure_shaper() (
     valid_shaper || die "$SHAPER_RULE"
     [[ $(address_info "$CLIENT_IP") == "$CLIENT_IFACE "* && $(<"/sys/class/net/$CLIENT_IFACE/type") == 1 ]] ||
         die 'Нужен клиентский IPv4 на Ethernet-интерфейсе.'
-    render_shaper "$candidate"
-    if ((previous)) && diff -qr --exclude='*.o' "$candidate" "$SHAPER_DIR" >/dev/null && (shaper_status); then return; fi
-    if ((!previous)) && systemctl cat "$unit" >/dev/null 2>&1; then die "Уже есть чужая служба $unit"; fi
-    if ! command -v clang >/dev/null || [[ ! -r /usr/include/bpf/bpf_helpers.h || ! -r /usr/include/linux/bpf.h ]]; then
-        ensure_packages clang libbpf-dev linux-libc-dev
+    # IP replacement compiles the new policy before touching the network.
+    if [[ $ONLY != replace-ip ]]; then
+        render_shaper "$candidate"
+        if ((previous)) && diff -qr --exclude='*.o' "$candidate" "$SHAPER_DIR" >/dev/null && (shaper_status); then return; fi
+        if ((!previous)) && systemctl cat "$unit" >/dev/null 2>&1; then die "Уже есть чужая служба $unit"; fi
+        build_shaper
     fi
-    python3 -I "$candidate/control" build
     if ((previous)); then
         python3 -I "$SHAPER_DIR/control" preflight
         systemctl stop "$unit"
@@ -2298,7 +2396,7 @@ check_free_inbounds() {
         address=$CLIENT_IP
         binding=${item#local:}
         if [[ $item != "$binding" ]]; then
-            [[ $ONLY != second-ip ]] || continue
+            [[ $ONLY != second-ip && $ONLY != replace-ip ]] || continue
             address=127.0.0.1
         fi
         flag=-ltn
@@ -3546,7 +3644,7 @@ deploy_node() (
     check_compose_owner
     docker compose --project-name remna-node --project-directory "$NODE_DIR" --env-file "$envfile" -f "$candidate" config --quiet
     [[ ! -L $NODE_DIR/xray-local ]] || die 'каталог выходов не должен быть символической ссылкой'
-    if [[ $ONLY != update && $ONLY != rollback ]]; then
+    if [[ $ONLY != update && $ONLY != rollback && $ONLY != replace-ip ]]; then
         install -d -m 700 "$NODE_DIR/xray-local"
         prepare_node_logs
     fi
@@ -4673,6 +4771,15 @@ publish_ports() {
         if [[ $live == true ]]; then wait_xray; fi
     fi
     verify_install
+    if [[ $ONLY == replace-ip ]]; then
+        if [[ $live == true ]]; then
+            check_xray_process
+            check_inbound_listeners
+            reconcile_outbounds check
+        fi
+        if [[ -n $SOCKS_GATEWAY ]]; then verify_psiphon "$SOCKS_GATEWAY"; fi
+        return
+    fi
     if [[ -n $SOCKS_GATEWAY ]]; then
         if ((switching)); then
             install_psiphon
@@ -4763,12 +4870,95 @@ change_ports() (
     show_summary
 )
 
-rollback_second_ip() {
+check_replacement_ip() {
+    python3 -I - "$1/$2" "$CLIENT_IFACE" "$MGMT_IP" "$IFACE" <<'PY'
+import ipaddress, json, subprocess, sys
+
+candidate, dev, management, primary = sys.argv[1:]
+address = ipaddress.IPv4Interface(candidate)
+network = address.network
+if network.prefixlen < 31 and address.ip in (network.network_address, network.broadcast_address):
+    sys.exit('Указан адрес сети или broadcast вместо IP B.')
+links = json.loads(subprocess.check_output(['ip', '-j', '-4', 'addr', 'show']))
+if not any(link['ifname'] == dev for link in json.loads(subprocess.check_output(['ip','-j','link','show']))):
+    sys.exit('Сохранённая сетевая карта IP B отсутствует.')
+for route in json.loads(subprocess.check_output(['ip','-j','-4','route','show','table','all'])):
+    if route.get('gateway') == str(address.ip):
+        sys.exit('Нельзя назначить адрес действующего шлюза как IP B.')
+for link in links:
+    for item in link['addr_info']:
+        if item['local'] == management and link['ifname'] == primary:
+            current = ipaddress.IPv4Interface(f"{management}/{item['prefixlen']}")
+            if current.network.overlaps(network) and not (network == current.network or network.prefixlen == 32):
+                sys.exit('Подсеть нового IP B пересекается с подсетью A с другим префиксом. Проверьте параметры провайдера.')
+PY
+}
+
+# On a dual node the address unit is already active. Its ExecStop reads the
+# address from the loaded unit, so stop it *before* reloading a changed file.
+check_address_owner() {
+    local file
+    render_address_unit > "$WORK_DIR/address.old"
+    if [[ ! -f $address_unit || -L $address_unit ]] || ! cmp -s "$address_unit" "$WORK_DIR/address.old"; then
+        die 'remna-address.service не совпадает с сохранённой схемой. Файлы не изменены.'
+    fi
+    for file in "${owned[@]:1}"; do
+        if [[ ! -f $file || -L $file ]] || ! cmp -s "$file" "$WORK_DIR/address-dependency.conf"; then
+            die "Проверьте $file: нужна управляемая зависимость Wants=remna-address.service."
+        fi
+    done
+    if [[ -n $(systemctl show -p DropInPaths --value remna-address.service) ]] ||
+       [[ $(systemctl show -p FragmentPath --value remna-address.service) != "$address_unit" ]]; then
+        die 'Служба remna-address переопределена вручную. Автоматическая замена отменена.'
+    fi
+    if [[ $WS == 0 && $CLIENT_IFACE != "$IFACE" ]]; then
+        if [[ ! -f $STATE_DIR/reply-policy || -L $STATE_DIR/reply-policy ]] || ! cmp -s "$STATE_DIR/reply-policy" "$WORK_DIR/reply-policy"; then
+            die 'Проверьте управляемую reply-policy.'
+        fi
+    fi
+    systemctl is-enabled --quiet remna-address.service || die 'remna-address.service не включена в автозапуск.'
+}
+
+rollback_client_ip() {
     local status=$1
     trap - EXIT
     if ((status == 0)); then exit 0; fi
     set +e
-    warn 'Переход на второй IP не завершён. Восстанавливаю схему single.'
+    warn "Перенос не завершён. Восстанавливаю прежнюю конфигурацию ($old_ip)."
+    if [[ -d $WORK_DIR/old-shaper ]]; then
+        systemctl stop remna-shaper.service
+        if ! mv -T "$SHAPER_DIR" "$WORK_DIR/rejected-shaper" || ! mv -T "$WORK_DIR/old-shaper" "$SHAPER_DIR"; then
+            warn 'Не удалось вернуть файлы шейпера.'
+        fi
+    fi
+    if ((service_started)); then
+        if ((replacing)); then
+            systemctl stop remna-address.service || warn 'Проверьте остановку службы нового адреса.'
+        else
+            systemctl disable --now remna-address.service >/dev/null 2>&1 || warn 'Не удалось остановить remna-address.service'
+        fi
+    fi
+    if ((unit_installed)); then
+        if ((replacing)); then
+            restore_file "$WORK_DIR/address.old" "$address_unit" 644
+        else
+            rm -f -- "$address_unit" "$docker_dropin"
+            if ((WS)); then rm -f -- "$nginx_dropin"; fi
+            if [[ -f $WORK_DIR/reply-policy ]]; then rm -f -- "$STATE_DIR/reply-policy"; fi
+        fi
+        systemctl daemon-reload || warn 'Не удалось перечитать systemd после отката'
+    fi
+    rollback_routing
+    if ((replacing && service_started && was_active)); then
+        if [[ $(address_info "$old_ip") == "$old_iface $old_prefix" ]]; then
+            systemctl start remna-address.service || warn 'Проверьте восстановление remna-address.service.'
+        else
+            warn 'Старый IP B отсутствует в ОС. Проверьте выделение адреса у провайдера.'
+        fi
+    fi
+    if ((shaper_moved)); then
+        systemctl start remna-shaper.service || warn 'Проверьте восстановление шейпера.'
+    fi
     if ((configs_installed)); then
         install -m 644 "$http_backup" "$http_conf"
         install -m 644 "$stream_backup" "$stream_conf"
@@ -4777,69 +4967,88 @@ rollback_second_ip() {
         fi
     fi
     rollback_publications
-    if ((service_started)); then
-        systemctl disable --now remna-address.service >/dev/null 2>&1 || warn 'Не удалось остановить remna-address.service'
-    fi
-    if ((deps_installed)); then
-        rm -f -- "$docker_dropin"
-        if ((WS)); then rm -f -- "$nginx_dropin"; fi
-    fi
-    if ((unit_installed)); then
-        rm -f -- "$address_unit"
-        if [[ -f $WORK_DIR/reply-policy ]]; then rm -f -- "$STATE_DIR/reply-policy"; fi
-    fi
-    if ((unit_installed || deps_installed)); then
-        systemctl daemon-reload || warn 'Не удалось перечитать systemd после отката'
-    fi
     if ((address_added)); then
-        ip address del "$new_ip/$new_prefix" dev "$IFACE" 2>/dev/null ||
-            warn "Не удалось удалить добавленный $new_ip/$new_prefix с интерфейса $IFACE"
+        ip address del "$new_ip/$new_prefix" dev "$CLIENT_IFACE" 2>/dev/null ||
+            warn "Не удалось удалить добавленный $new_ip/$new_prefix с интерфейса $CLIENT_IFACE"
     fi
-    rollback_routing
-    if ((WS)); then
-        warn "Если A-записи доменов уже указывали на IP B $new_ip, верните их на IP A $MGMT_IP."
-        warn 'Контейнер RemnaNode не перезапускался.'
-    fi
+    if ((WS && !replacing)); then warn "Если DNS уже указывает на $new_ip, верните обе A-записи на $MGMT_IP."; fi
     exit "$status"
 }
 
 # With nginx, move the listeners without touching RemnaNode. With published
 # container ports, Docker has to recreate the container to change the host IP.
-upgrade_second_ip() (
-    local new_ip=$SECOND_IP new_prefix=$SECOND_PREFIX
-    local http_conf=/etc/nginx/conf.d/remna-node.conf
-    local stream_conf=/etc/nginx/stream-conf.d/remna-node.conf
-    local address_unit=/etc/systemd/system/remna-address.service
-    local nginx_dropin=/etc/systemd/system/nginx.service.d/remna-address.conf
-    local docker_dropin=/etc/systemd/system/docker.service.d/remna-address.conf
-    local info existing_iface existing_prefix path
-    local address_added=0 unit_installed=0 deps_installed=0 service_started=0
-    local configs_installed=0 settings_committed=0 summary_committed=0
-    local http_backup=$WORK_DIR/second-ip.http.old
-    local stream_backup=$WORK_DIR/second-ip.stream.old
-    local settings_backup=$WORK_DIR/settings.old summary_backup=$WORK_DIR/summary.old
+move_client_ip() (
+    # EXIT must still see these after errexit unwinds local variables. All
+    # assignments are private to this subshell, including the commit flags.
+    new_ip=$SECOND_IP new_prefix=$SECOND_PREFIX old_ip=$CLIENT_IP old_prefix=$CLIENT_PREFIX old_iface=$CLIENT_IFACE
+    replacing=0 was_active=0 shaper_moved=0
+    http_conf=/etc/nginx/conf.d/remna-node.conf
+    stream_conf=/etc/nginx/stream-conf.d/remna-node.conf
+    address_unit=/etc/systemd/system/remna-address.service
+    nginx_dropin=/etc/systemd/system/nginx.service.d/remna-address.conf
+    docker_dropin=/etc/systemd/system/docker.service.d/remna-address.conf
+    address_added=0 unit_installed=0 service_started=0
+    configs_installed=0 settings_committed=0 summary_committed=0
+    http_backup=$WORK_DIR/second-ip.http.old
+    stream_backup=$WORK_DIR/second-ip.stream.old
+    settings_backup=$WORK_DIR/settings.old summary_backup=$WORK_DIR/summary.old
+    local info existing_iface existing_prefix path local_ip confirm='' live
     local -a owned=("$address_unit" "$docker_dropin")
 
-    [[ -s $STATE_DIR/settings.conf && -s $STATE_DIR/panel-summary.md && -s $NODE_DIR/compose.yaml && -s $NODE_DIR/.env ]] ||
-        die 'нужна завершённая установка этим скриптом'
-    [[ $NETWORK_MODE == single ]] || die 'переход на второй IP доступен только из режима single'
-    [[ ! -e $SHAPER_DIR ]] || die 'Перед сменой IP снимите лимит: --only shaper --limit off. После переноса задайте его снова.'
-    [[ $CLIENT_IP == "$MGMT_IP" ]] || die 'текущие настройки не являются single-режимом'
-    [[ -n $new_ip ]] || die 'укажите новый IP B через --client-ip'
+    if [[ $ONLY == replace-ip ]]; then
+        replacing=1
+        [[ $NETWORK_MODE == dual ]] || die 'Замена B доступна только в dual. Для single используйте --only second-ip.'
+        read -r _ _ local_ip _ <<< "${SSH_CONNECTION:-}"
+        [[ -z $local_ip || $local_ip == "$MGMT_IP" ]] || die 'Для замены B подключитесь по SSH к IP A или используйте консоль провайдера.'
+        [[ $(address_info "$MGMT_IP") == "$IFACE "* ]] || die 'Не найден IP A на сохранённом интерфейсе.'
+    else
+        [[ $NETWORK_MODE == single ]] || die 'Для замены существующего B используйте --only replace-ip.'
+        [[ ! -e $SHAPER_DIR ]] || die 'Перед переходом с single снимите лимит: --only shaper --limit off.'
+    fi
     valid_node_ip "$new_ip" || die 'некорректный новый IP B'
     [[ $new_ip != "$MGMT_IP" ]] || die 'IP B должен отличаться от IP A'
+    [[ $new_ip != "$old_ip" ]] || die 'Этот IP B уже сохранён. Для диагностики используйте --check.'
+    [[ $new_ip != "$SOCKS_GATEWAY" ]] || die 'IP B не должен совпадать со шлюзом Psiphon.'
     info=$(address_info "$new_ip")
+    [[ $info != *$'\n'* ]] || die 'Новый IP найден на нескольких интерфейсах.'
     read -r existing_iface existing_prefix <<< "$info"
-    CLIENT_IFACE=${existing_iface:-$IFACE}
+    if ((replacing)) && [[ -n $existing_iface && $existing_iface != "$old_iface" ]]; then
+        die "Новый адрес находится на $existing_iface, ожидался $old_iface. Для смены сетевой карты сначала настройте сеть отдельно."
+    fi
     if [[ -n $existing_iface ]]; then
         if [[ -n $new_prefix && $new_prefix != "$existing_prefix" ]]; then
             die "IP B уже настроен как /$existing_prefix"
         fi
         new_prefix=$existing_prefix
-    else
-        [[ -n $new_prefix ]] || die 'укажите --client-prefix N для IP B по данным провайдера'
+    elif [[ -z $new_prefix ]]; then
+        if ((replacing && !NON_INTERACTIVE)); then
+            prompt new_prefix 'Префикс нового IP B от провайдера (1–32)'
+        else
+            die 'укажите --client-prefix N для IP B по данным провайдера'
+        fi
     fi
     [[ $new_prefix =~ ^([1-9]|[12][0-9]|3[0-2])$ ]] || die 'префикс IP B: 1–32'
+    if ((replacing)); then
+        check_replacement_ip "$new_ip" "$new_prefix"
+        log "IP B: $old_ip/$old_prefix → $new_ip/$new_prefix ($old_iface). API и выход: $MGMT_IP."
+        if [[ -z $existing_iface ]]; then warn 'Используйте только адрес, выделенный и направленный провайдером на эту VPS.'; fi
+        if [[ $INBOUND_PORTS == host ]] || ((${#INBOUNDS[@]})); then
+            warn 'Пересоздание RemnaNode прервёт подключения. В host нужен loopback или listen=env:REMNA_CLIENT_IP.'
+        fi
+        if [[ -e $SHAPER_DIR || -e $SHAPER_UNIT ]]; then
+            warn 'Шейпер будет перенесён. Счётчики квот начнутся заново.'
+        fi
+        if ((!NON_INTERACTIVE)); then
+            choose confirm 'Переключить вход на новый IP B? DNS и старый адрес останутся без изменений' нет
+            if ((!confirm)); then log 'Изменения отменены.'; return; fi
+        fi
+        if systemctl is-active --quiet remna-address.service; then was_active=1; fi
+        if [[ -e $SHAPER_DIR || -L $SHAPER_DIR || -e $SHAPER_UNIT || -L $SHAPER_UNIT ]]; then
+            check_shaper_owner
+            shaper_status
+            load_shaper_limit
+        fi
+    fi
     systemctl is-active --quiet docker || die 'docker не запущен; переход отменён'
     if ((WS)); then
         owned+=("$nginx_dropin")
@@ -4856,11 +5065,22 @@ upgrade_second_ip() (
         install -m 600 "$stream_conf" "$stream_backup"
     else
         check_managed_compose
+        live=$(docker exec remnanode /command/s6-svstat -o up /run/service/xray)
+        [[ $live == true || $live == false ]] || die 'Не удалось определить состояние Xray.'
+        if ((replacing)); then
+            verify_node_image
+            check_local_mount
+            render_local_outbounds > "$WORK_DIR/expected-outbounds.json"
+            cmp -s "$WORK_DIR/expected-outbounds.json" "$NODE_DIR/xray-local/$LOCAL_OUTBOUNDS" || die 'Проверьте сохранённые локальные выходы.'
+        fi
     fi
-    if [[ $WS == 0 && $CLIENT_IFACE != "$IFACE" ]]; then owned+=("$STATE_DIR/reply-policy"); fi
-    for path in "${owned[@]}"; do
-        [[ ! -L $path && ! -e $path ]] || die "переход отменён: $path уже существует"
-    done
+    if ((!replacing)); then
+        CLIENT_IFACE=${existing_iface:-$IFACE}
+        if [[ $WS == 0 && $CLIENT_IFACE != "$IFACE" ]]; then owned+=("$STATE_DIR/reply-policy"); fi
+        for path in "${owned[@]}"; do
+            [[ ! -L $path && ! -e $path ]] || die "переход отменён: $path уже существует"
+        done
+    fi
 
     # Render all candidates before touching live services.
     NETWORK_MODE=dual
@@ -4868,23 +5088,51 @@ upgrade_second_ip() (
     CLIENT_PREFIX=$new_prefix
     validate_settings
     render_all "$WORK_DIR"
+    if ((replacing)); then
+        CLIENT_IP=$old_ip CLIENT_PREFIX=$old_prefix check_address_owner
+        if [[ $CLIENT_IFACE == "$IFACE" && -n $ROUTING$CLIENT_GATEWAY ]]; then
+            die 'Для одной сетевой карты не нужны --client-gateway и --configure-routing.'
+        fi
+        if [[ $WS == 0 && $CLIENT_IFACE != "$IFACE" && $was_active == 1 && -n $(address_info "$old_ip") ]]; then
+            bash "$STATE_DIR/reply-policy" check "$old_ip" "$CLIENT_IFACE" || die 'Не подтверждена действующая политика ответов Docker для старого B.'
+        fi
+    fi
     stage_publications
     if (( ! WS )); then check_free_inbounds; fi
+    if [[ -n $LIMIT ]]; then
+        render_shaper "$WORK_DIR/shaper"
+        build_shaper
+    fi
 
-    trap 'rollback_second_ip "$?"' EXIT
-    configure_routing
-    PHASE=second-ip
-    if ((WS)); then check_dns; fi
-
-    if [[ -z $existing_iface && -z $(address_info "$new_ip") ]]; then
-        ip address replace "$new_ip/$new_prefix" dev "$IFACE"
+    trap 'rollback_client_ip "$?"' EXIT
+    if [[ -z $existing_iface ]]; then
+        ip address add "$new_ip/$new_prefix" dev "$CLIENT_IFACE"
         address_added=1
     fi
     [[ $(address_info "$new_ip") == "$CLIENT_IFACE $new_prefix" ]] || die 'не удалось подтвердить новый IP B и его префикс'
-    unit_installed=1
-    deps_installed=1
-    service_started=1
-    install_address_service
+    if ((replacing)) && [[ $CLIENT_IFACE == "$IFACE" ]]; then
+        ip -4 route get 1.1.1.1 | awk -v ip="$MGMT_IP" '{for (i=1;i<NF;i++) if ($i=="src" && $(i+1)==ip) ok=1} END {exit !ok}' ||
+            die 'После добавления IP B основной исходящий адрес должен остаться IP A.'
+    fi
+    if ((replacing)); then configure_routing "$old_ip/$old_prefix"; else configure_routing; fi
+    PHASE=$ONLY
+    if ((replacing)); then
+        service_started=1
+        systemctl stop remna-address.service
+        unit_installed=1
+        install -m 644 "$WORK_DIR/remna-address.service" "$address_unit"
+        systemctl daemon-reload
+        systemctl start remna-address.service
+    else
+        if ((WS)); then check_dns; fi
+        unit_installed=1
+        service_started=1
+        install_address_service
+    fi
+    if [[ -n $LIMIT ]]; then
+        shaper_moved=1
+        configure_shaper
+    fi
 
     if ((WS)); then
         configs_installed=1
@@ -4895,14 +5143,22 @@ upgrade_second_ip() (
         verify_install
         check_ws_upgrade
     else
-        local live
-        live=$(docker exec remnanode /command/s6-svstat -o up /run/service/xray)
         publish_ports "$live" 0
     fi
     commit_publications
     commit_routing
     trap - EXIT
-    ok 'Нода переведена на два IPv4: клиентский IP B, IP A остаётся для API и выхода.'
+    if ((replacing)); then
+        ok "Входной IP B: $old_ip → $CLIENT_IP. IP A не менялся."
+        if ((WS)); then
+            log "Переключите A-записи $WS_DOMAIN и $TCP_DOMAIN на $CLIENT_IP. После обновления DNS: remnainstall --check."
+        else
+            log 'Проверьте внешний прокси и профиль, обновите DNS или адрес подключения клиента. Затем: remnainstall --check.'
+        fi
+        warn "Старый адрес $old_ip не удалялся. Проверьте привязки в ОС перед его возвратом провайдеру."
+    else
+        ok 'Нода переведена на два IPv4: клиентский IP B, IP A остаётся для API и выхода.'
+    fi
     show_summary
 )
 
@@ -4948,7 +5204,7 @@ menu_network() {
     local action value prefix gateway
     local -a args
     menu_items 'Публикации Docker / host (без nginx)' 'Перейти с одного IPv4 на два' \
-        'Маршрутизация двух карт' 'Системный DNS'
+        'Заменить входящий IP B (dual)' 'Маршрутизация двух карт' 'Системный DNS'
     prompt action 'Сеть (0 — назад)' 0
     case $action in
         0) return ;;
@@ -4958,21 +5214,24 @@ menu_network() {
             [[ $value != 0 ]] || return 0
             menu_confirm 'Изменить публикации? При смене пересоздаётся нода, соединения прервутся' || return 0
             menu_run --only ports --inbound-ports "$value" ;;
-        2|3)
-            if [[ $action == 2 ]]; then
+        2|3|4)
+            if [[ $action != 4 ]]; then
                 prompt value 'Новый клиентский IPv4 (0 — отмена)' 0
                 [[ $value != 0 ]] || return 0
                 prompt prefix 'Префикс 1–32 (auto — IP уже настроен)' auto
-                args=(--only second-ip --client-ip "$value")
+                if [[ $action == 3 ]]; then args=(--only replace-ip); else args=(--only second-ip); fi
+                args+=(--client-ip "$value")
                 if [[ $prefix != auto ]]; then args+=(--client-prefix "$prefix"); fi
             else
                 args=(--only routing)
             fi
             prompt gateway 'Шлюз второй карты (auto — из ОС)' auto
             if [[ $gateway != auto ]]; then args+=(--client-gateway "$gateway"); fi
-            menu_confirm 'Изменить сеть? Возможен разрыв подключений. Нужен доступ к консоли VPS' || return 0
+            if [[ $action != 3 ]]; then
+                menu_confirm 'Изменить сеть? Возможен разрыв подключений. Нужен доступ к консоли VPS' || return 0
+            fi
             menu_run "${args[@]}" ;;
-        4) menu_confirm 'Проверить и настроить DNS на VPS?' || return 0; menu_run --only dns ;;
+        5) menu_confirm 'Проверить и настроить DNS на VPS?' || return 0; menu_run --only dns ;;
         *) warn 'Выберите пункт сети из списка.' ;;
     esac
 }
@@ -5097,7 +5356,7 @@ install_node() {
         return
     fi
     if [[ $ONLY == ports ]]; then PHASE=ports; change_ports; return; fi
-    if [[ $ONLY == second-ip ]]; then PHASE=second-ip; upgrade_second_ip; return; fi
+    if [[ $ONLY == second-ip || $ONLY == replace-ip ]]; then PHASE=$ONLY; move_client_ip; return; fi
     if [[ $ONLY == routing ]]; then
         configure_routing
         verify_install

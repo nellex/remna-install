@@ -239,7 +239,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/nellex/remna-install/main/in
 | With `--only shaper` | Action |
 | :--- | :--- |
 | `--limit status` | Show the saved policy and verify the service and both `tc` filters. |
-| `--limit off` | Remove limits and disable startup. Do this before changing IPs or Docker bindings, then reapply limits and external ports. Exemptions are kept. |
+| `--limit off` | Remove limits and disable startup. Do this before `--only second-ip` or changing Docker bindings, then reapply limits and external ports. Exemptions are kept. Leave the shaper on for `--only replace-ip`. |
 | `--shaper-ports 443/tcp,443/udp` | Replace the external ports while keeping the active rates, quota and penalty. |
 | `--shaper-ports auto` | Restore defaults: `443/tcp` with nginx, otherwise public Docker bindings. |
 
@@ -333,6 +333,28 @@ bash <(curl -fsSL https://raw.githubusercontent.com/nellex/remna-install/main/in
 
 Moving nginx does not recreate RemnaNode. Moving published ports in `--no-ws` mode recreates the container. On success, run `--check`: the old address no longer accepts clients. On rollback, restore the A records to their original IP if you changed DNS.
 
+### Replacing client IP B
+
+On an existing `dual` node connect to **IP A** or use your provider's console. In `remnainstall` choose **4 → 3 · Заменить входящий IP B**. Supply an IPv4 allocated to this VPS. A, the node key, the profile and local outbounds stay unchanged. On older versions [update the local command](#managing-an-installed-node) with `--only cli` first.
+
+If the provider already assigned the new IP on the same NIC, its prefix is detected:
+
+```bash
+remnainstall --only replace-ip --client-ip 192.0.2.30
+```
+
+Otherwise supply **your provider's prefix**, for example:
+
+```bash
+remnainstall --only replace-ip --client-ip 192.0.2.30 --client-prefix 32
+```
+
+- Allow the client ports on the new B at your provider first. Confirm that you are connected to A. The default answer is no. `--non-interactive` skips confirmation; changing two-NIC routes needs separate consent (`--configure-routing`).
+- The installer moves `remna-address`, nginx or Docker bindings, the report and active shaper, including external ports, quota and exemptions. Counters restart. With nginx the container stays up. With public Docker bindings or `host`, **connections are interrupted**. In `host`, use `listen: env:REMNA_CLIENT_IP` for public traffic rather than a literal old IP. For `local:` or `none`, check your external Caddy bindings yourself; the installer does not edit them.
+- On a separate NIC, preconfigured networking must persist in the OS. The installer can migrate static Netplan/ifupdown policies it previously configured if their unchanged `routing-*/stage` copy is available. When changing subnets, confirm B's gateway with the provider and add `--client-gateway IPv4` if needed. Moving to another NIC or using custom policies requires separate network configuration.
+- **You control DNS.** Lower the TTL beforehand. After the move, point both nginx domains (or your client domain) at the new B and run `remnainstall --check`. Test an external connection. Until caches expire clients may reach the old IP where managed listeners have already stopped.
+- Failures trigger rollback of this attempt. The old IP is not automatically removed from the OS; this cannot restore an address the provider already revoked. Review OS configuration and retire the unused binding before releasing the IP. Check dependent addresses before removing any primary address.
+
 ### Two network interfaces
 
 The wizard identifies NICs by IP during a `dual` install or `--only second-ip`. It leaves working routes alone and asks before fixing incorrect ones. Unattended installs require `--configure-routing` to authorize changes.
@@ -371,6 +393,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/nellex/remna-install/main/in
 | :--- | :--- |
 | `update` / `rollback` | [Change the RemnaNode image or restore the previous one](#updating-remnanode). |
 | `shaper` | [Limit bandwidth per client IPv4](#per-ip-bandwidth-limits). |
+| `replace-ip` | [Replace client IP B in dual mode](#replacing-client-ip-b). |
 | `optimize` | BBR and `fq` where supported, buffers, limits and logs. |
 | `warp` | WireGuard in Xray via [wgcf](https://github.com/ViRb3/wgcf). |
 | `psiphon` | [Private SOCKS5](https://github.com/Chara-Freedom/vps-psiphon) on the Docker gateway or `127.0.0.1` in host mode. Requires `/dev/net/tun`. |
