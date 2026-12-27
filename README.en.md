@@ -335,7 +335,9 @@ Moving nginx does not recreate RemnaNode. Moving published ports in `--no-ws` mo
 
 ### Replacing management IP A
 
-If the provider changed the main IPv4 address, connect over SSH **to the new A** or use the provider console. The OS must already have the address configured persistently on the same NIC and use it for egress. The installer checks the address, route and external IPv4. It does not change SSH, the primary gateway or the firewall. Allow access to the new API endpoint only from the panel.
+If the provider changed the main IPv4 address, connect over SSH **to the new A** or use the provider console. The OS must already have the address configured persistently on the same NIC. Allow access to the new API endpoint only from the panel.
+
+When both addresses use one NIC (for example, two `/32`s) but `ip -4 route get 1.1.1.1` shows B as `src`, confirm the override in the wizard or add `--override-source` to `--only replace-ip --mgmt-ip`. The script checks egress from A first, then changes only `src` of the single IPv4 default route for the **whole VPS**, not the gateway or SSH. `remna-source.service` reapplies it at boot. Verification failures trigger rollback. Keep the provider console open. If the saved A is already correct, fixing only the route does not recreate the node.
 
 In `remnainstall` select **4 → 6 · Заменить основной IP A**. If you already selected **4 → 3** to change B, the installer reports the A mismatch and offers to move both together. The default is to cancel. With `--non-interactive`, specify the new A explicitly.
 
@@ -472,7 +474,11 @@ Run `--check-tcp`. Paste a current TCP subscription link when prompted. Pressing
 <details>
 <summary><strong>How do I rerun or automate installation?</strong></summary>
 
-State is in `/opt/remna-install`; Compose and `.env` are in `/opt/remnanode`. Reruns keep the mode and ports. Legacy installations use `--ws`. Do not delete state to change modes.
+In `remnainstall` → **6 → 4** choose **1** to reuse saved settings (`--install`), **2** to edit them in the wizard (`--install --edit`), or **0** to go back. If the provider already removed your old A, choose **2**. Enter the new A assigned in the OS and check B. If Linux uses a different source address, the wizard offers to [pin A](#replacing-management-ip-a).
+
+Enter keeps a suggested value. Edit the single-NIC `single`/`dual` layout, name, addresses, ports, Xray bindings or domains, WS path and email. The nginx / custom Xray mode and valid node key are retained. The wizard shows changes before applying; the default is **no**. Reinstallation may interrupt connections. Configure DNS for new domains first. After moving the API, update the node Address and port in the panel and run `remnainstall --check`.
+
+State is in `/opt/remna-install`; Compose and `.env` are in `/opt/remnanode`. Normal reruns retain saved settings. Legacy installations use `--ws`. Do not delete state to change modes.
 
 In `--non-interactive` mode, supply the options from `--help` and use `--secret-file` with just the key value in a mode `600` file. Never pass the key in arguments. Without `--ip-mode`, a separate `--client-ip` selects `dual`; otherwise the network defaults to `single`. The default mode is `--ws` with no optional components. With `--no-ws` and no port list only the API is published. The `--no-*` flags do not remove existing components.
 

@@ -24,6 +24,7 @@ declare -a PORT_KEYS=(NODE_PORT HTTP_PORT WS_PORT TCP_PORT) SETTING_KEYS=() INBO
 # macOS ships Bash 3.2. Defer rejection until main so a streamed --help
 # consumes the whole download instead of closing curl's pipe early.
 if ((BASH_VERSINFO[0] >= 4)); then
+    declare -A prior=()
     readonly -A PORT_DEFAULTS=([NODE_PORT]=2112 [HTTP_PORT]=18080 [WS_PORT]=27020 [TCP_PORT]=27021)
     readonly -A PORT_LABELS=(
         [NODE_PORT]='Порт API RemnaNode для подключения панели (IP A)'
@@ -48,11 +49,12 @@ readonly COMPOSE_BINARY_URL=https://github.com/docker/compose/releases/download/
 readonly COMPOSE_BINARY_SHA256=dba9d98e1ba5bfe11d88c99b9bd32fc4a0624a30fafe68eea34d61a3e42fd372
 NETWORK_MODE='' NAME='' MGMT_IP='' CLIENT_IP='' CLIENT_PREFIX='' IFACE='' CLIENT_IFACE='' WS_DOMAIN='' TCP_DOMAIN='' WS_PATH='' EMAIL=''
 NEW_MGMT_IP='' SECOND_IP='' SECOND_PREFIX=''
-ROUTING='' CLIENT_GATEWAY='' ROUTE_BACKUP=''
+ROUTING='' CLIENT_GATEWAY='' ROUTE_BACKUP='' OVERRIDE_SOURCE=''
 OS_CODENAME='' OS_NAME=''
 NODE_PORT='' HTTP_PORT='' WS_PORT='' TCP_PORT=''
 WS='' INBOUND_PORTS='' NEW_INBOUND_PORTS=''
 SECRET_FILE='' RENDER_DIR='' WORK_DIR='' MODE=install NON_INTERACTIVE=0 PHASE=arguments
+EDIT_INSTALL=0 shaper_moved_for_edit=0
 WARP='' PSIPHON='' OPTIMIZE='' ZRAM='' XANMOD='' ONLY='' TUNED=0
 WARP_PROFILE='' WARP_JSON='' SOCKS_GATEWAY='' REPLACE_PSIPHON=0
 APT_READY=0
@@ -148,7 +150,8 @@ usage() {
     cat <<'HELP'
 Использование: bash install.sh [параметры] или remnainstall [параметры]
 Без параметров: bash install.sh — мастер установки; remnainstall — меню ноды.
-Повторный запуск мастера из локальной команды: remnainstall --install.
+Повторная установка: remnainstall --install (прежние параметры) или --install --edit
+(изменить параметры установленной ноды с подтверждением; меню 6 → 4).
 На прежней установке: bash install.sh --only cli (добавить или обновить remnainstall).
 SECRET_KEY и ссылка VLESS видны при вводе. Не включайте их в скриншоты и записи терминала.
 
@@ -169,6 +172,9 @@ SECRET_KEY и ссылка VLESS видны при вводе. Не включа
                          В single префикс берётся по IP A на интерфейсе
   --interface eth0       интерфейс IP A; обычно определяется автоматически
                          IP B на другой карте должен быть уже назначен в ОС
+  --override-source      с --only replace-ip --mgmt-ip: выбрать A как исходный IPv4 VPS
+                         на одной карте. Меняется только src основного маршрута, не шлюз.
+                         Нужны назначенный A, SSH через A или консоль и одна default route.
   --configure-routing    разрешить настройку маршрутов двух карт без вопроса (также second-ip/replace-ip)
   --client-gateway IP    шлюз второй карты, если он не указан провайдером в системе
   --ws-domain DOMAIN     домен WebSocket, A-запись на публичный IPv4 (IP B или единый в single)
@@ -238,7 +244,7 @@ SECRET_KEY и ссылка VLESS видны при вводе. Не включа
                          перенос опубликованных портов пересоздаёт контейнер
                          replace-ip: --mgmt-ip IP для смены A (API и DIRECT) и/или
                          --client-ip IP [--client-prefix N] для смены B в dual.
-                         Новый A уже должен быть основным IPv4 ОС. Подключайтесь по SSH
+                         Новый A должен быть назначен в ОС. Для смены src: --override-source. SSH
                          к новому A или через консоль. В single вместе с A меняется вход.
                          При смене A нода пересоздаётся: обновите Address в панели вручную.
                          Смена только B прерывает соединения в host и при публичных портах Docker.
@@ -277,6 +283,7 @@ parse_args() {
             --summary|--check|--check-tcp|--profile) set_mode "${1#--}"; shift; continue ;;
             --non-interactive) NON_INTERACTIVE=1; shift; continue ;;
             --configure-routing) ROUTING=1; shift; continue ;;
+            --override-source) OVERRIDE_SOURCE=1; shift; continue ;;
             --replace-psiphon) REPLACE_PSIPHON=1; shift; continue ;;
             --ws|--no-ws|--warp|--no-warp|--psiphon|--no-psiphon|--optimize|--no-optimize|--zram|--no-zram|--xanmod|--no-xanmod)
                 option=${1#--}; enabled=1
@@ -330,6 +337,10 @@ parse_args() {
         shift 2
     done
     [[ $REPLACE_PSIPHON == 0 || $ONLY == psiphon ]] || die '--replace-psiphon требует --only psiphon'
+    if [[ -n $OVERRIDE_SOURCE ]]; then
+        [[ $ONLY == replace-ip && -n $MGMT_IP && -z $ROUTING$CLIENT_GATEWAY ]] ||
+            die '--override-source применяется с --only replace-ip --mgmt-ip без настройки второй карты'
+    fi
     if [[ -n $NODE_VERSION ]]; then
         [[ $ONLY == update && $NODE_VERSION =~ ^([0-9]+\.[0-9]+\.[0-9]+|sha256:[0-9a-f]{64})$ ]] || die '--node-version: нужен тег X.Y.Z или digest sha256 с --only update'
     fi
@@ -693,9 +704,10 @@ collect_ports() {
     for key in "${PORT_KEYS[@]}"; do
         [[ -z ${!key} ]] || continue
         while :; do
-            prompt "$key" "${PORT_LABELS[$key]}" "${PORT_DEFAULTS[$key]}"
+            prompt "$key" "${PORT_LABELS[$key]}" "${prior[$key]:-${PORT_DEFAULTS[$key]}}"
             if ((NON_INTERACTIVE)); then break; fi
             if ! valid_port "$key"; then warn "${PORT_LABELS[$key]}: $PORT_RULE"; continue; fi
+            if ((EDIT_INSTALL)) && [[ ${!key} == "${prior[$key]}" ]]; then break; fi
             occupied=$(ss -H -ltn "sport = :${!key}") || die 'не удалось проверить занятые порты'
             [[ -n $occupied ]] || break
             warn "TCP-порт ${!key} уже занят. Выберите другой порт."
@@ -1124,8 +1136,34 @@ commit_routing() {
     ROUTE_BACKUP=''
 }
 
+apply_routing_plan() {
+    cat > "$ROUTE_BACKUP/rollback.sh" <<'SH'
+#!/bin/bash
+set -eu
+cd "${0%/*}"
+exec 8>lock
+flock -x 8
+[[ -f pending ]] || exit 0
+failed=0
+# shellcheck disable=SC1091
+source ./restore
+((failed == 0)) && mv pending rolled-back
+SH
+    : > "$ROUTE_BACKUP/pending"
+    systemd-run --quiet --unit="remna-${ROUTE_BACKUP##*/}" --on-active=3min --timer-property=AccuracySec=1s \
+        /bin/bash "$ROUTE_BACKUP/rollback.sh"
+    systemctl is-active --quiet "remna-${ROUTE_BACKUP##*/}.timer" || die 'не запущен таймер отката сети'
+    (cd "$ROUTE_BACKUP"; flock -x 8; [[ -f pending ]]; timeout -k 5 90 bash -eu ./apply) 8>"$ROUTE_BACKUP/lock"
+}
+
+verify_host_egress() {
+    local observed
+    observed=$(curl -q --noproxy '*' -4fsS --max-time 10 https://checkip.amazonaws.com)
+    [[ $observed == "$MGMT_IP" ]] || die "внешний IPv4 хоста не совпал с IP A $MGMT_IP"
+}
+
 configure_routing() {
-    local local_ip observed
+    local local_ip
     if [[ $CLIENT_IFACE == "$IFACE" ]]; then
         [[ -z $ROUTING$CLIENT_GATEWAY ]] || die 'настройка маршрутов предназначена для двух разных сетевых карт'
         return 0
@@ -1144,26 +1182,133 @@ configure_routing() {
     [[ $ROUTING == 1 ]] || die 'настройте маршруты вручную или повторите с --configure-routing'
     ROUTE_BACKUP=$(mktemp -d "$STATE_DIR/routing-XXXXXXXX")
     routing_plan prepare "${1:-}"
-    cat > "$ROUTE_BACKUP/rollback.sh" <<'SH'
-#!/bin/bash
-set -eu
-cd "${0%/*}"
-exec 8>lock
-flock -x 8
-[[ -f pending ]] || exit 0
-failed=0
-# shellcheck disable=SC1091
-source ./restore
-((failed == 0)) && mv pending rolled-back
-SH
-    : > "$ROUTE_BACKUP/pending"
-    systemd-run --quiet --unit="remna-${ROUTE_BACKUP##*/}" --on-active=3min --timer-property=AccuracySec=1s \
-        /bin/bash "$ROUTE_BACKUP/rollback.sh"
-    systemctl is-active --quiet "remna-${ROUTE_BACKUP##*/}.timer" || die 'не запущен таймер отката сети'
-    (cd "$ROUTE_BACKUP"; flock -x 8; [[ -f pending ]]; timeout -k 5 90 bash -eu ./apply) 8>"$ROUTE_BACKUP/lock"
+    apply_routing_plan
     routing_plan check
-    observed=$(curl -q --noproxy '*' -4fsS --max-time 10 https://checkip.amazonaws.com)
-    [[ $observed == "$MGMT_IP" ]] || die "внешний IPv4 хоста не совпал с IP A $MGMT_IP"
+    verify_host_egress
+}
+
+# Re-evaluate the provider's route on every boot, never replay an old gateway.
+# A rollback only reverses our exact change, not a concurrent DHCP update.
+render_source_route() {
+    cat <<'PY'
+import ipaddress, json, subprocess, sys
+from pathlib import Path
+
+def ip(*args):
+    return subprocess.check_output(['ip', '-4', *args], text=True)
+
+def default_route():
+    lines = ip('-o', 'route', 'show', 'table', 'main', 'default').splitlines()
+    if len(lines) != 1:
+        sys.exit('Для выбора IP A нужен единственный маршрут default IPv4 в main.')
+    return lines[0].split()
+
+def with_source(route, dev, address):
+    # Preserve the exact gateway, onlink, protocol, metric and link settings.
+    fields = {}
+    i = 1
+    while i < len(route):
+        key = route[i]
+        if key == 'onlink':
+            i += 1
+            continue
+        if key not in ('via','dev','proto','scope','metric','src','mtu','advmss') or key in fields or i+1 >= len(route):
+            sys.exit('Нестандартный маршрут default. Автоматическая смена src отменена.')
+        fields[key] = route[i+1]
+        i += 2
+    if route[0] != 'default' or fields.get('dev') != dev or fields.get('via') == address:
+        sys.exit('Проверьте карту и шлюз основного маршрута IPv4.')
+    result = route.copy()
+    if 'src' in fields:
+        result[result.index('src')+1] = address
+    else:
+        result += ['src', address]
+    return result
+
+def apply(dev, address, save):
+    target = str(ipaddress.IPv4Address(address))
+    links = json.loads(ip('-j','addr','show'))
+    owners = [link['ifname'] for link in links for a in link['addr_info'] if a['local'] == target]
+    if owners != [dev]:
+        sys.exit(f'Нужна единственная привязка IP A на {dev}.')
+    old = default_route()
+    wanted = with_source(old, dev, target)
+    if old != wanted:
+        if save:
+            Path('original').write_text(json.dumps([old, dev, target]))
+        ip('route','change',*wanted)
+    for dst in ('1.1.1.1','8.8.8.8'):
+        if dst == target:
+            continue
+        active = json.loads(ip('-j','route','get',dst))[0]
+        if active.get('dev') != dev or active.get('prefsrc') != target:
+            sys.exit(f'Выход к {dst} не через IP A на {dev}. Проверьте ip rule.')
+
+if sys.argv[1] == 'rollback':
+    if Path('original').exists():
+        previous, dev, target = json.loads(Path('original').read_text())
+        current = default_route()
+        if current != previous:
+            def without_source(route):
+                if 'src' not in route:
+                    return route
+                i = route.index('src')
+                return route[:i] + route[i+2:]
+            if without_source(previous) != without_source(current) or current != with_source(current,dev,target):
+                sys.exit('Маршрут изменён извне. Не перезаписываю его при откате.')
+            ip('route','change',*previous)
+elif sys.argv[1] == 'boot':
+    settings = dict(line.split('=',1) for line in Path(__file__).with_name('settings.conf').read_text().splitlines())
+    apply(settings['IFACE'], settings['MGMT_IP'], False)
+else:
+    apply(sys.argv[2], sys.argv[3], True)
+PY
+}
+
+configure_source_route() {
+    local unit=remna-source.service file=$STATE_DIR/source-route service=/etc/systemd/system/remna-source.service
+    ROUTE_BACKUP=$(mktemp -d "$STATE_DIR/routing-XXXXXXXX")
+    render_source_route > "$ROUTE_BACKUP/source-route"
+    cat > "$ROUTE_BACKUP/$unit" <<EOF
+# Managed by remna-install
+[Unit]
+Description=Preferred source IPv4 for the node
+Wants=network-online.target
+After=network-online.target remna-address.service
+Before=docker.service nginx.service
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I $file boot
+[Install]
+WantedBy=multi-user.target
+EOF
+    printf 'python3 -I ./source-route apply %q %q\n' "$IFACE" "$MGMT_IP" > "$ROUTE_BACKUP/apply"
+    echo 'python3 -I ./source-route rollback || failed=1' > "$ROUTE_BACKUP/restore"
+    if [[ -e $file || -L $file || -e $service || -L $service ]]; then
+        if [[ -L $file || -L $service ]] || ! cmp -s "$file" "$ROUTE_BACKUP/source-route" ||
+           ! cmp -s "$service" "$ROUTE_BACKUP/$unit" || ! systemctl is-enabled --quiet "$unit"; then
+            die "Проверьте $file и $service: файлы изменены или служба отключена."
+        fi
+    else
+        if systemctl cat "$unit" >/dev/null 2>&1; then die "Уже есть чужая служба $unit"; fi
+        cat >> "$ROUTE_BACKUP/apply" <<EOF
+: > installing
+install -m 600 source-route $file
+install -m 644 $unit $service
+systemctl daemon-reload
+systemctl enable $unit
+EOF
+        cat >> "$ROUTE_BACKUP/restore" <<EOF
+if [[ -f installing ]]; then
+    if [[ -e $service ]]; then systemctl disable $unit || failed=1; fi
+    rm -f -- $service $file || failed=1
+    systemctl daemon-reload || failed=1
+fi
+EOF
+    fi
+    apply_routing_plan
+    verify_host_egress
+    ok "Исходящий IPv4 хоста: $MGMT_IP ($IFACE). Шлюз не менялся."
 }
 
 # Return the exact interface/CIDR holding an address. No regexp matching of IPs.
@@ -1190,14 +1335,14 @@ collect_settings() {
         fi
     fi
     if [[ -z $NETWORK_MODE ]] && ((NON_INTERACTIVE == 0)); then
-        prompt NETWORK_MODE 'Схема сети: 1 — один IPv4, 2 — два IPv4 (IP A и IP B)' 2
+        prompt NETWORK_MODE 'Схема сети: 1 — один IPv4, 2 — два IPv4 (IP A и IP B)' "${prior[NETWORK_MODE]:-2}"
     fi
     if [[ -n $NETWORK_MODE && $NETWORK_MODE != single && $NETWORK_MODE != dual ]]; then
         die 'режим сети: single или dual'
     fi
     if [[ -z $NAME ]]; then
         while :; do
-            prompt NAME 'Имя ноды в панели (например node01)'
+            prompt NAME 'Имя ноды в панели (например node01)' "${prior[NAME]:-}"
             valid_node_name "$NAME" && break
             warn "$NAME_RULE"
         done
@@ -1213,6 +1358,14 @@ collect_settings() {
             for field in "${!fields[@]}"; do
                 if [[ ${fields[$field]} == src ]]; then suggested=${fields[$((field+1))]}; break; fi
             done
+        fi
+    fi
+    if ((EDIT_INSTALL)); then
+        if [[ -n $(address_info "${prior[MGMT_IP]}") ]]; then
+            suggested=${prior[MGMT_IP]}
+        else
+            warn "Прежний IP A ${prior[MGMT_IP]} отсутствует. Укажите новый адрес, назначенный в ОС."
+            if [[ ${prior[NETWORK_MODE]} == dual && $suggested == "${prior[CLIENT_IP]}" ]]; then suggested=''; fi
         fi
     fi
     [[ -n $MGMT_IP ]] || prompt MGMT_IP 'IP A (панель / выход)' "$suggested"
@@ -1232,16 +1385,25 @@ collect_settings() {
             [[ -z $CLIENT_PREFIX || $CLIENT_PREFIX == "$existing_prefix" ]] || die "IP A уже настроен как /$existing_prefix"
             CLIENT_PREFIX=$existing_prefix
         else
+            if ((EDIT_INSTALL)) && [[ ${prior[NETWORK_MODE]} == dual ]]; then
+                prompt CLIENT_IP 'IP B (клиентский вход)' "${prior[CLIENT_IP]}"
+            fi
             [[ -n $CLIENT_IP ]] || prompt CLIENT_IP 'IP B (клиентский вход)'
             if ! valid_node_ip "$CLIENT_IP"; then die 'некорректный IPv4 сервера'; fi
             [[ $CLIENT_IP != "$MGMT_IP" ]] || die 'IP A и IP B должны отличаться'
             info=$(address_info "$CLIENT_IP")
+            [[ $info != *$'\n'* ]] || die 'IP B найден на нескольких интерфейсах.'
             read -r existing_iface existing_prefix <<< "$info"
             if [[ -n $existing_iface ]]; then
                 CLIENT_IFACE=${CLIENT_IFACE:-$existing_iface}
                 [[ $existing_iface == "$CLIENT_IFACE" ]] || die "IP B перемещён с $CLIENT_IFACE на $existing_iface"
                 CLIENT_PREFIX=${CLIENT_PREFIX:-$existing_prefix}
                 [[ $CLIENT_PREFIX == "$existing_prefix" ]] || die "IP B уже настроен как /$existing_prefix"
+            elif ((EDIT_INSTALL)) && [[ ${prior[NETWORK_MODE]} == dual ]]; then
+                CLIENT_IFACE=${prior[CLIENT_IFACE]}
+                if [[ ${prior[CLIENT_IP]} == "$CLIENT_IP" ]]; then
+                    prompt CLIENT_PREFIX 'Префикс IP B по данным провайдера' "${prior[CLIENT_PREFIX]}"
+                fi
             elif [[ -n $CLIENT_IFACE && $CLIENT_IFACE != "$IFACE" ]]; then
                 die "Восстановите IP B на $CLIENT_IFACE в сетевых настройках ОС"
             fi
@@ -1271,19 +1433,20 @@ collect_settings() {
     if (( ! WS )); then
         if [[ -z $INBOUND_PORTS ]]; then
             while :; do
-                prompt INBOUND_PORTS 'Порты Xray (host, список 443/tcp,local:27020/tcp или none — только API)' none
+                prompt INBOUND_PORTS 'Порты Xray (host, список 443/tcp,local:27020/tcp или none — только API)' "${prior[INBOUND_PORTS]:-none}"
                 parse_inbounds && break
                 warn "$INBOUND_RULE"
             done
         fi
         return 0
     fi
-    [[ -n $WS_DOMAIN ]] || prompt WS_DOMAIN 'Домен WebSocket (без https://)'
-    [[ -n $TCP_DOMAIN ]] || prompt TCP_DOMAIN 'Домен TCP/TLS (без https://)'
+    [[ -n $WS_DOMAIN ]] || prompt WS_DOMAIN 'Домен WebSocket (без https://)' "${prior[WS_DOMAIN]:-}"
+    [[ -n $TCP_DOMAIN ]] || prompt TCP_DOMAIN 'Домен TCP/TLS (без https://)' "${prior[TCP_DOMAIN]:-}"
+    if ((EDIT_INSTALL)); then prompt WS_PATH 'Внешний путь WebSocket' "${prior[WS_PATH]}"; fi
     if [[ -z $WS_PATH ]]; then
         WS_PATH="/$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
     fi
-    [[ -n $EMAIL ]] || prompt EMAIL "Email для сертификата Let's Encrypt"
+    [[ -n $EMAIL ]] || prompt EMAIL "Email для сертификата Let's Encrypt" "${prior[EMAIL]:-}"
 }
 
 validate_settings() {
@@ -2002,7 +2165,7 @@ configure_shaper() (
     [[ $(address_info "$CLIENT_IP") == "$CLIENT_IFACE "* && $(<"/sys/class/net/$CLIENT_IFACE/type") == 1 ]] ||
         die 'Нужен клиентский IPv4 на Ethernet-интерфейсе.'
     # IP replacement compiles the new policy before touching the network.
-    if [[ $ONLY != replace-ip ]]; then
+    if [[ $ONLY != replace-ip && $shaper_moved_for_edit == 0 ]]; then
         render_shaper "$candidate"
         if ((previous)) && diff -qr --exclude='*.o' "$candidate" "$SHAPER_DIR" >/dev/null && (shaper_status); then return; fi
         if ((!previous)) && systemctl cat "$unit" >/dev/null 2>&1; then die "Уже есть чужая служба $unit"; fi
@@ -2349,8 +2512,8 @@ stage_nginx_hosts() {
     render_http > "$target/http.conf"
     render_stream > "$target/stream.conf"
     if [[ $MODE == install ]]; then
-        protect_config /etc/nginx/conf.d/remna-node.conf "$target/http.conf"
-        protect_config /etc/nginx/stream-conf.d/remna-node.conf "$target/stream.conf"
+        protect_config /etc/nginx/conf.d/remna-node.conf "$target/http.conf" "$WORK_DIR/before/http.conf"
+        protect_config /etc/nginx/stream-conf.d/remna-node.conf "$target/stream.conf" "$WORK_DIR/before/stream.conf"
     fi
 }
 
@@ -3410,6 +3573,19 @@ open_session() {
         load_settings "$STATE_DIR/settings.conf"
         load_components
     fi
+    if ((EDIT_INSTALL)); then
+        [[ -t 1 ]] || die 'Для редактирования параметров нужен терминал.'
+        [[ -s $STATE_DIR/panel-summary.md && -s $STATE_DIR/settings.conf && -s $NODE_DIR/compose.yaml && -s $NODE_DIR/.env ]] ||
+            die 'Для изменения параметров нужна завершённая установка.'
+        validate_settings
+        local key
+        for key in "${SETTING_KEYS[@]}"; do
+            prior[$key]=${!key}
+            if [[ $key != WS ]]; then printf -v "$key" '%s' ''; fi
+        done
+        INBOUNDS=() LOCAL_INBOUNDS=()
+        log 'Enter сохраняет предложенное значение. Режим nginx / свой Xray и ключ ноды сохраняются.'
+    fi
     if [[ $MODE != install ]]; then
         [[ -s $STATE_DIR/settings.conf && -s $STATE_DIR/panel-summary.md && ( $WS == 0 || -s $STATE_DIR/xray-profile.json ) && -s $NODE_DIR/compose.yaml && -s $NODE_DIR/.env ]] ||
             die 'нужна завершённая установка этим скриптом'
@@ -3429,7 +3605,7 @@ open_session() {
     if [[ -n $LIMIT ]]; then select_shaper_ports; fi
     check_clean_server
 
-    install -d -m 700 "$STATE_DIR"
+    if ((!EDIT_INSTALL)); then install -d -m 700 "$STATE_DIR"; fi
     WORK_DIR=$(mktemp -d "$STATE_DIR/work.XXXXXXXX")
 }
 
@@ -3488,7 +3664,7 @@ prepare_compose() {
     done
     TUNED=$current_tuned
     # Preserve a previous generated layout during resume, but reject manual edits.
-    protect_config "$current" "$candidate" "${variants[@]}"
+    protect_config "$current" "$candidate" "${variants[@]}" "$WORK_DIR/before/compose.yaml"
 }
 
 prepare_limits() {
@@ -3636,11 +3812,11 @@ rollback_deploy() {
         restore_file "$WORK_DIR/previous.yaml" "$NODE_DIR/compose.yaml" 600
     fi
     if [[ -s $WORK_DIR/previous.yaml || -s $WORK_DIR/previous.env ]]; then
-        if [[ -f $WORK_DIR/bridge-moved ]] && ! rebuild_node_bridge "$old_mgmt"; then
+        if [[ -f $WORK_DIR/bridge-moved ]] && ! rebuild_node_bridge "$old_mgmt" "$NAME" "${prior[NAME]:-$NAME}"; then
             warn 'Не удалось восстановить прежнюю сеть Docker. Проверьте сеть ноды и compose.yaml.'
             exit "$rc"
         fi
-        if ! compose up -d --no-deps --wait --wait-timeout 30 remnanode || ! wait_listener "$NODE_PORT" 30; then
+        if ! compose up -d --no-deps --wait --wait-timeout 30 remnanode || ! wait_listener "${prior[NODE_PORT]:-$NODE_PORT}" 30; then
             warn 'Прежний API не ответил. Проверьте docker logs remnanode; перезагрузка запрещена.'
         fi
     fi
@@ -3686,9 +3862,9 @@ deploy_node() (
     fi
     if [[ $envfile != "$NODE_DIR/.env" ]]; then install -m 600 "$envfile" "$NODE_DIR/.env"; fi
     if ! cmp -s "$file" "$candidate"; then install -m 600 "$candidate" "$file"; fi
-    if [[ -n $NEW_MGMT_IP && $INBOUND_PORTS != host ]]; then
+    if [[ -s $WORK_DIR/bridge ]]; then
         : > "$WORK_DIR/bridge-moved"
-        rebuild_node_bridge "$MGMT_IP"
+        rebuild_node_bridge "$MGMT_IP" "${prior[NAME]:-$NAME}" "$NAME"
     fi
     compose up -d --no-deps --wait --wait-timeout 30 remnanode
     wait_listener "$NODE_PORT" 30 || die 'API RemnaNode не открыл порт. Проверьте SECRET_KEY и docker logs remnanode.'
@@ -3924,9 +4100,15 @@ install_nginx() {
 
     PHASE=certificate
     log 'Выпуск / проверка сертификата обоих доменов через HTTP-01'
-    certbot certonly --webroot -w "/var/www/$NAME" --cert-name "$WS_DOMAIN" \
-        --key-type ecdsa --agree-tos --non-interactive --keep-until-expiring \
-        --email "$EMAIL" -d "$WS_DOMAIN" -d "$TCP_DOMAIN"
+    if ((EDIT_INSTALL)) && [[ $WS_DOMAIN == "${prior[WS_DOMAIN]}" && $TCP_DOMAIN == "${prior[TCP_DOMAIN]}" &&
+          $NAME == "${prior[NAME]}" && $EMAIL == "${prior[EMAIL]}" ]] &&
+       openssl x509 -in "/etc/letsencrypt/live/$WS_DOMAIN/fullchain.pem" -checkend 86400 -noout >/dev/null 2>&1; then
+        log 'Использую действующий сертификат. Обновлением управляет certbot.timer.'
+    else
+        certbot certonly --webroot -w "/var/www/$NAME" --cert-name "$WS_DOMAIN" \
+            --key-type ecdsa --agree-tos --non-interactive --keep-until-expiring \
+            --email "$EMAIL" -d "$WS_DOMAIN" -d "$TCP_DOMAIN"
+    fi
     install -d -m 755 /etc/letsencrypt/renewal-hooks/deploy
     install -m 750 "$WORK_DIR/renew-nginx" /etc/letsencrypt/renewal-hooks/deploy/remna-nginx
     if [[ $first_config != "$WORK_DIR/nginx.conf" ]]; then
@@ -4490,7 +4672,7 @@ run_components() {
     if ((WARP)); then optional_step warp install_warp; fi
     if ((PSIPHON)); then optional_step psiphon install_psiphon; fi
     if ((OPTIMIZE)); then optional_step optimize run_optimization; fi
-    if [[ -n $LIMIT ]]; then optional_step shaper configure_shaper; fi
+    if [[ -n $LIMIT && $shaper_moved_for_edit == 0 ]]; then optional_step shaper configure_shaper; fi
     load_components
     PHASE=verification
     section 'Проверка ноды'
@@ -4505,6 +4687,7 @@ run_components() {
     else
         verify_profile "$STATE_DIR/xray-profile.json"
     fi
+    if ((EDIT_INSTALL)); then commit_reinstall; fi
     if ((${#FAILED[@]})); then
         show_summary
         die "Не завершены: ${FAILED[*]}. Параметры ноды сохранены. Ядро и перезагрузка пропущены."
@@ -4896,9 +5079,12 @@ change_ports() (
 # Docker cannot change host_ipv4 on an existing bridge. Keep its exact private
 # subnet and gateway (including the Psiphon listener), not Docker's next pool.
 prepare_management_move() {
-    local peers network=${NAME}_exit
     check_free_binding "$NEW_MGMT_IP" "$NODE_PORT/tcp"
-    if [[ $INBOUND_PORTS == host ]]; then return; fi
+    if [[ $INBOUND_PORTS != host ]]; then capture_node_bridge; fi
+}
+
+capture_node_bridge() {
+    local peers network=${NAME}_exit
     peers=$(docker ps -a --filter "network=$network" --format '{{.Names}}')
     [[ -z $peers || $peers == remnanode ]] || die "В сети $network есть другие контейнеры. Перенос отменён."
     docker network inspect "$network" | python3 -I -c '
@@ -4921,7 +5107,7 @@ print(ipaddress.IPv4Network(pool["Subnet"]), ipaddress.IPv4Address(pool["Gateway
 }
 
 rebuild_node_bridge() {
-    local address=$1 network=${NAME}_exit subnet gateway id owner
+    local address=$1 network=${2}_exit target=${3}_exit subnet gateway id owner
     local -a options=()
     read -r subnet gateway < "$WORK_DIR/bridge" || return 1
     if ((!WS)); then options+=(--opt com.docker.network.bridge.name=remna-node0); fi
@@ -4935,7 +5121,7 @@ rebuild_node_bridge() {
     fi
     docker network create --driver bridge --subnet "$subnet" --gateway "$gateway" \
         --label com.docker.compose.project=remna-node --label com.docker.compose.network=egress \
-        --opt "com.docker.network.host_ipv4=$address" "${options[@]}" "$network" >/dev/null
+        --opt "com.docker.network.host_ipv4=$address" "${options[@]}" "$target" >/dev/null
 }
 
 publish_management_ip() {
@@ -4963,43 +5149,73 @@ publish_management_ip() {
     esac
 }
 
-# A is owned by the OS/provider. Never add an address or replace a default
-# route based on SSH_CONNECTION; use it only to guard the active session.
+primary_ipv4() {
+    ip -4 route get 1.1.1.1 | awk -v dev="$IFACE" '
+        {for(i=1;i<NF;i++){if($i=="dev") d=$(i+1); if($i=="src") a=$(i+1)}}
+        END{if(d==dev) print a}'
+}
+
+# A must already be locally assigned. SSH is a guard, not proof of ownership.
+plan_source_route() {
+    local target=$1 primary=$2 local_ip info observed
+    read -r _ _ local_ip _ <<< "${SSH_CONNECTION:-}"
+    valid_node_ip "$target" || die 'Некорректный новый IP A.'
+    [[ -z $local_ip || $local_ip == "$target" ]] || die "Подключитесь по SSH к IP A ($target) или используйте консоль провайдера."
+    info=$(address_info "$target")
+    [[ $info == "$IFACE "* && $info != *$'\n'* ]] || die "Нужна единственная привязка IP A $target на $IFACE. Проверьте ip -br -4 addr."
+    if [[ $target != "$primary" || $OVERRIDE_SOURCE == 1 ]]; then
+        [[ $CLIENT_IFACE == "$IFACE" && -z $ROUTING$CLIENT_GATEWAY ]] || die 'Переопределение исходного IPv4 доступно только на одной карте.'
+        warn "Linux выбирает $primary. Будет закреплён src $target для исходящего IPv4 всей VPS через $IFACE. Шлюз не меняется."
+        if [[ $OVERRIDE_SOURCE != 1 ]]; then
+            if ((NON_INTERACTIVE)); then die 'Для смены источника явно укажите --override-source с --mgmt-ip.'; fi
+            choose OVERRIDE_SOURCE 'Переопределить исходящий IPv4 сейчас и при загрузке? Нужен доступ к консоли VPS' нет
+            if ((!OVERRIDE_SOURCE)); then return; fi
+        fi
+        observed=$(curl -q --noproxy '*' --interface "$target" -4fsS --max-time 10 https://checkip.amazonaws.com) ||
+            die "Нет подтверждённого выхода с $target. Маршрут не изменён."
+        [[ $observed == "$target" ]] || die "Внешний адрес не совпал с $target. Проверьте NAT у провайдера."
+    fi
+}
+
 plan_management_ip() {
-    local local_ip route primary info observed
+    local local_ip primary target info
     read -r _ _ local_ip _ <<< "${SSH_CONNECTION:-}"
     if [[ -n $local_ip && $NETWORK_MODE == dual && ( $local_ip == "$CLIENT_IP" || $local_ip == "$SECOND_IP" ) ]]; then
         die 'Для замены подключитесь по SSH к IP A, не к клиентскому адресу, или используйте консоль провайдера.'
     fi
-    route=$(ip -4 route get 1.1.1.1) || die 'Не найден основной маршрут IPv4. Проверьте сеть у хостера.'
-    primary=$(awk -v dev="$IFACE" '{for(i=1;i<NF;i++){if($i=="dev") d=$(i+1); if($i=="src") a=$(i+1)}} END{if(d==dev) print a}' <<< "$route")
+    primary=$(primary_ipv4) || die 'Не найден основной маршрут IPv4. Проверьте сеть у хостера.'
     valid_node_ip "$primary" || die "Не найден основной исходящий IPv4 на $IFACE. Сначала настройте сеть в ОС."
-    if [[ -n $NEW_MGMT_IP ]]; then
-        valid_node_ip "$NEW_MGMT_IP" || die 'Некорректный новый IP A.'
-        [[ $NEW_MGMT_IP != "$MGMT_IP" ]] || die 'Этот IP A уже сохранён. При смене только B не задавайте --mgmt-ip.'
-        [[ $NEW_MGMT_IP == "$primary" ]] || die "Основной исходящий IPv4 на $IFACE — $primary. Сначала настройте новый IP A в ОС."
+    target=${NEW_MGMT_IP:-$primary}
+    if [[ -z $NEW_MGMT_IP && $NETWORK_MODE == dual && ( $primary == "$CLIENT_IP" || $primary == "$SECOND_IP" ) ]]; then
+        target=$MGMT_IP
+        if [[ -z $(address_info "$target") ]]; then
+            die 'Linux выбирает клиентский IP, а прежнего A нет в ОС. Укажите новый A через --mgmt-ip или мастер 6 → 4.'
+        fi
     fi
-    if [[ ( $primary == "$CLIENT_IP" && $NETWORK_MODE == dual ) || $primary == "$SECOND_IP" ]]; then
+    if [[ ( $target == "$CLIENT_IP" && $NETWORK_MODE == dual ) || $target == "$SECOND_IP" ]]; then
         die 'IP B должен отличаться от основного IP A. Проверьте исходящий маршрут.'
     fi
-    [[ -z $local_ip || $local_ip == "$primary" ]] || die "Подключитесь по SSH к IP A ($primary) или используйте консоль провайдера."
-    info=$(address_info "$primary")
-    [[ $info == "$IFACE "* && $info != *$'\n'* ]] || die "Нужна единственная привязка IP A $primary на $IFACE."
-    if [[ $primary == "$MGMT_IP" ]]; then return; fi
+    [[ $target != "$SOCKS_GATEWAY" ]] || die 'IP A не должен совпадать со шлюзом Psiphon.'
+    plan_source_route "$target" "$primary"
+    if [[ $OVERRIDE_SOURCE == 0 ]]; then return; fi
+    if [[ $target == "$MGMT_IP" ]]; then
+        if [[ -n $NEW_MGMT_IP && $OVERRIDE_SOURCE != 1 ]]; then die 'Этот IP A уже сохранён и используется для выхода. При смене B не указывайте его повторно.'; fi
+        NEW_MGMT_IP=''
+        return
+    fi
     if [[ -z $NEW_MGMT_IP ]]; then
-        warn "Сохранённый IP A: $MGMT_IP. Основной IP в ОС: $primary ($IFACE)."
-        if ((NON_INTERACTIVE)); then die "Для совместной замены подтвердите новый A: добавьте --mgmt-ip $primary"; fi
+        warn "Сохранённый IP A: $MGMT_IP. Основной IP в ОС: $target ($IFACE)."
+        if ((NON_INTERACTIVE)); then die "Для совместной замены подтвердите новый A: добавьте --mgmt-ip $target"; fi
         choose adopt 'Заменить также IP A для API и DIRECT? Контейнер будет пересоздан' нет
         if ((!adopt)); then return; fi
-        NEW_MGMT_IP=$primary
+        NEW_MGMT_IP=$target
     fi
-    [[ $primary != "$SOCKS_GATEWAY" ]] || die 'IP A не должен совпадать со шлюзом Psiphon.'
     if [[ $NETWORK_MODE == single ]]; then
-        new_ip=$primary new_prefix=${info#* }
+        info=$(address_info "$target")
+        new_ip=$target new_prefix=${info#* }
     fi
-    observed=$(curl -q --noproxy '*' -4fsS --max-time 10 https://checkip.amazonaws.com) || die 'Не удалось проверить внешний IPv4 хоста. Настройки не изменены.'
-    [[ $observed == "$primary" ]] || die "Внешний IPv4 хоста не совпадает с новым IP A $primary. Проверьте NAT и маршруты."
-    log "IP A: $MGMT_IP → $primary ($IFACE). API: $primary:$NODE_PORT, выход DIRECT: $primary."
+    if [[ $OVERRIDE_SOURCE != 1 ]]; then MGMT_IP=$target verify_host_egress; fi
+    log "IP A: $MGMT_IP → $target ($IFACE). API: $target:$NODE_PORT, выход DIRECT: $target."
     warn 'Разрешите порт API на новом A только для панели. Укажите новый Address ноды в панели, иначе Xray может ждать профиль.'
 }
 
@@ -5074,6 +5290,11 @@ rollback_node_ips() {
     if ((unit_installed)); then
         if ((replacing)); then
             restore_file "$WORK_DIR/address.old" "$address_unit" 644
+            if ((EDIT_INSTALL)); then
+                restore_file "$WORK_DIR/before/address-dependency.conf" "$docker_dropin" 644
+                if ((WS)); then restore_file "$WORK_DIR/before/address-dependency.conf" "$nginx_dropin" 644; fi
+                systemctl enable remna-address.service || warn 'Проверьте автозапуск службы IP B.'
+            fi
         else
             rm -f -- "$address_unit" "$docker_dropin"
             if ((WS)); then rm -f -- "$nginx_dropin"; fi
@@ -5094,6 +5315,7 @@ rollback_node_ips() {
     fi
     if ((configs_installed)); then
         if ((!nginx_active)); then systemctl stop nginx; fi
+        if ((EDIT_INSTALL)); then restore_file "$WORK_DIR/before/nginx.conf" /etc/nginx/nginx.conf 644; fi
         install -m 644 "$http_backup" "$http_conf"
         install -m 644 "$stream_backup" "$stream_conf"
         if ((nginx_active)) && { ! nginx -t || ! systemctl reload nginx; }; then
@@ -5101,14 +5323,18 @@ rollback_node_ips() {
         fi
     fi
     rollback_publications
-    if [[ -n $NEW_MGMT_IP && -z $(address_info "$old_mgmt") ]]; then
+    if ((EDIT_INSTALL)); then
+        if ((WS)); then restore_file "$WORK_DIR/old-profile" "$STATE_DIR/xray-profile.json" 600; fi
+        if [[ ! -e $WORK_DIR/was-tuned ]]; then rm -f -- "$STATE_DIR/limits.enabled"; fi
+    fi
+    if [[ $MGMT_IP != "$old_mgmt" && -z $(address_info "$old_mgmt") ]]; then
         warn 'Хостер уже снял прежний A. Скрипт не назначает его заново; старый API может быть недоступен.'
     fi
     if ((address_added)); then
         ip address del "$new_ip/$new_prefix" dev "$CLIENT_IFACE" 2>/dev/null ||
             warn "Не удалось удалить добавленный $new_ip/$new_prefix с интерфейса $CLIENT_IFACE"
     fi
-    if ((WS && !replacing)); then warn "Если DNS уже указывает на $new_ip, верните обе A-записи на $MGMT_IP."; fi
+    if ((WS && !replacing && !EDIT_INSTALL)); then warn "Если DNS уже указывает на $new_ip, верните обе A-записи на $MGMT_IP."; fi
     exit "$status"
 }
 
@@ -5146,9 +5372,7 @@ plan_client_ip() {
 
 # Keep the API, DIRECT and client bindings in a single transaction. EXIT needs
 # the state after errexit unwinds locals, so rollback data lives in this subshell.
-move_node_ips() (
-    new_ip=${SECOND_IP:-$CLIENT_IP} new_prefix=$CLIENT_PREFIX
-    old_ip=$CLIENT_IP old_prefix=$CLIENT_PREFIX old_iface=$CLIENT_IFACE old_mgmt=$MGMT_IP
+begin_network_change() {
     replacing=0 was_active=0 shaper_moved=0
     http_conf=/etc/nginx/conf.d/remna-node.conf
     stream_conf=/etc/nginx/stream-conf.d/remna-node.conf
@@ -5160,13 +5384,28 @@ move_node_ips() (
     http_backup=$WORK_DIR/second-ip.http.old
     stream_backup=$WORK_DIR/second-ip.stream.old
     settings_backup=$WORK_DIR/settings.old summary_backup=$WORK_DIR/summary.old
+}
+
+move_node_ips() (
+    new_ip=${SECOND_IP:-$CLIENT_IP} new_prefix=$CLIENT_PREFIX
+    old_ip=$CLIENT_IP old_prefix=$CLIENT_PREFIX old_iface=$CLIENT_IFACE old_mgmt=$MGMT_IP
+    begin_network_change
     local existing_iface='' path confirm='' adopt='' live=false move_inbound=0 question
     local -a owned=("$address_unit" "$docker_dropin")
     if [[ $ONLY == replace-ip ]]; then
         replacing=1
         [[ -z $SECOND_IP || $NETWORK_MODE == dual ]] || die 'Замена B доступна только в dual. В single задайте --mgmt-ip для общего адреса.'
         plan_management_ip
-        if [[ $adopt == 0 ]]; then log 'Изменения отменены.'; return; fi
+        if [[ $adopt == 0 || $OVERRIDE_SOURCE == 0 ]]; then log 'Изменения отменены.'; return; fi
+        if [[ -z $NEW_MGMT_IP$SECOND_IP ]]; then
+            if ((!NON_INTERACTIVE)) && ! menu_confirm "Закрепить исходящий IP A $MGMT_IP без пересоздания ноды?"; then log 'Изменения отменены.'; return; fi
+            trap 'rollback_routing' EXIT
+            configure_source_route
+            verify_install
+            commit_routing
+            trap - EXIT
+            return
+        fi
     else
         [[ $NETWORK_MODE == single ]] || die 'Для замены существующего B используйте --only replace-ip.'
         [[ ! -e $SHAPER_DIR ]] || die 'Перед переходом с single снимите лимит: --only shaper --limit off.'
@@ -5265,6 +5504,7 @@ move_node_ips() (
     fi
 
     trap 'rollback_node_ips "$?"' EXIT
+    if [[ $OVERRIDE_SOURCE == 1 ]]; then configure_source_route; fi
     if [[ -n $SECOND_IP && -z $existing_iface ]]; then
         ip address add "$new_ip/$new_prefix" dev "$CLIENT_IFACE"
         address_added=1
@@ -5410,7 +5650,8 @@ menu_network() {
             menu_run "${args[@]}" ;;
         5) menu_confirm 'Проверить и настроить DNS на VPS?' || return 0; menu_run --only dns ;;
         6)
-            log 'Укажите уже настроенный в ОС основной IP. В single на него переедет и клиентский вход.'
+            log 'Укажите IP на карте VPS. Если Linux выбирает другой адрес, можно закрепить исходящий IP A.'
+            log 'В single на него переедет и клиентский вход.'
             prompt value 'Новый IP A (0 — отмена)' 0
             [[ $value != 0 ]] || return 0
             menu_run --only replace-ip --mgmt-ip "$value" ;;
@@ -5478,8 +5719,16 @@ menu_installer() {
             [[ ! -e $value && ! -L $value ]] || { warn 'Нужен новый каталог.'; return; }
             menu_preview "$value" ;;
         4)
-            menu_confirm 'Повторить установку с сохранёнными параметрами? Возможен перезапуск служб' || return 0
-            menu_run --install ;;
+            menu_items 'Повторить с сохранёнными параметрами' 'Изменить параметры в мастере и переустановить'
+            prompt value 'Повторная установка (0 — назад)' 0
+            case $value in
+                0) return ;;
+                1)
+                    menu_confirm 'Повторить установку с сохранёнными параметрами? Возможен перезапуск служб' || return 0
+                    menu_run --install ;;
+                2) menu_run --install --edit ;;
+                *) warn 'Выберите 1, 2 или 0 для отмены.' ;;
+            esac ;;
         5) menu_run --help ;;
         *) warn 'Выберите пункт установки из списка.' ;;
     esac
@@ -5524,6 +5773,161 @@ management_menu() {
     done
 }
 
+# Rebuild the old managed files from the saved values, without validating
+# whether the provider still assigns the old addresses to this machine.
+render_prior_install() (
+    local key
+    for key in "${SETTING_KEYS[@]}"; do printf -v "$key" '%s' "${prior[$key]}"; done
+    validate_settings
+    MODE=render LIMIT=''
+    render_all "$WORK_DIR/before"
+)
+
+confirm_reinstall() {
+    local key label changed=0
+    section 'Повторная установка · изменения'
+    for key in "${SETTING_KEYS[@]}"; do
+        [[ ${prior[$key]} != "${!key}" ]] || continue
+        case $key in
+            MGMT_IP) label='IP A' ;; CLIENT_IP) label='IP клиентов' ;; CLIENT_PREFIX) label='Префикс' ;;
+            NAME) label='Имя ноды' ;; NETWORK_MODE) label='Схема сети' ;;
+            NODE_PORT|HTTP_PORT|WS_PORT|TCP_PORT) label=${PORT_LABELS[$key]} ;;
+            *) label=$key ;;
+        esac
+        printf '  %s: %s → %s\n' "$label" "${prior[$key]}" "${!key}"
+        changed=1
+    done
+    if ((!changed)); then log 'Сохранённые параметры ноды не изменены.'; fi
+    if [[ $OVERRIDE_SOURCE == 1 ]]; then warn "Исходящий адрес всей VPS: $MGMT_IP через $IFACE."; fi
+    if [[ $CLIENT_IP != "$old_ip" && -e $SHAPER_DIR ]]; then warn 'При переносе шейпера счётчики начнутся заново.'; fi
+    warn 'Установка может прервать соединения. Адрес и порт в панели, профиль и DNS обновляете вы.'
+    menu_confirm 'Применить показанные параметры и повторить установку?'
+}
+
+stage_reinstall() {
+    local before=$WORK_DIR/before path
+    local -a owned=("$address_unit" "$docker_dropin")
+    render_prior_install
+    stage_publications
+    if ((TUNED)); then : > "$WORK_DIR/was-tuned"; fi
+    if ((WS)); then
+        owned+=("$nginx_dropin")
+        install -m 600 "$STATE_DIR/xray-profile.json" "$WORK_DIR/old-profile"
+        install -m 600 "$http_conf" "$http_backup"
+        install -m 600 "$stream_conf" "$stream_backup"
+        if systemctl is-active --quiet nginx; then nginx_active=1; else nginx_active=0; fi
+        if [[ -L /var/www/$NAME || -L /var/www/$NAME/.well-known || -L /var/www/$NAME/.well-known/acme-challenge ]]; then
+            die 'Каталог сайта не должен содержать символических ссылок.'
+        fi
+        protect_config "/var/www/$NAME/index.html" "$before/index.html"
+        protect_config /etc/letsencrypt/renewal-hooks/deploy/remna-nginx "$before/renew-nginx"
+    fi
+    if [[ ${prior[NETWORK_MODE]} == dual ]]; then
+        replacing=1
+        if systemctl is-active --quiet remna-address.service; then was_active=1; fi
+        NAME=${prior[NAME]} CLIENT_IP=$old_ip CLIENT_PREFIX=$old_prefix CLIENT_IFACE=$old_iface \
+            IFACE=${prior[IFACE]} WORK_DIR=$before check_address_owner
+        mv "$before/address.old" "$WORK_DIR/address.old"
+    elif [[ $NETWORK_MODE == dual ]]; then
+        for path in "${owned[@]}"; do [[ ! -e $path && ! -L $path ]] || die "Путь уже занят: $path"; done
+    fi
+    check_compose_owner
+    if [[ $NAME != "${prior[NAME]}" ]] && docker network inspect "${NAME}_exit" >/dev/null 2>&1; then die 'Новое имя сети Docker уже занято.'; fi
+    if [[ $MGMT_IP != "$old_mgmt" || $NODE_PORT != "${prior[NODE_PORT]}" ]]; then check_free_binding "$MGMT_IP" "$NODE_PORT/tcp"; fi
+    if [[ $INBOUND_PORTS != host && ${prior[INBOUND_PORTS]:-} != host && ( $MGMT_IP != "$old_mgmt" || $NAME != "${prior[NAME]}" ) ]]; then
+        NAME=${prior[NAME]} MGMT_IP=$old_mgmt capture_node_bridge
+    fi
+    if [[ -n $SOCKS_GATEWAY && $INBOUND_PORTS != "${prior[INBOUND_PORTS]:-}" && ( $INBOUND_PORTS == host || ${prior[INBOUND_PORTS]:-} == host ) ]]; then
+        die 'Для переноса Psiphon между host и bridge сначала смените режим через Сеть → Публикации.'
+    fi
+    if [[ -e $SHAPER_DIR || -e $SHAPER_UNIT ]]; then
+        check_shaper_owner
+        CLIENT_IP=$old_ip CLIENT_IFACE=$old_iface load_shaper_limit
+        select_shaper_ports
+        if [[ $(<"$SHAPER_DIR/policy") != "$(shaper_scope) "* ]]; then
+            render_shaper "$WORK_DIR/shaper"
+            build_shaper
+            shaper_moved_for_edit=1
+        fi
+    fi
+    prepare_limits
+    render_all "$WORK_DIR"
+    prepare_secret
+}
+
+apply_reinstall_network() {
+    if [[ $OVERRIDE_SOURCE == 1 ]]; then configure_source_route; fi
+    if [[ $NETWORK_MODE == dual ]]; then
+        if [[ -z $(address_info "$CLIENT_IP") ]]; then
+            ip address add "$CLIENT_IP/$CLIENT_PREFIX" dev "$CLIENT_IFACE"
+            address_added=1
+        fi
+        if ((replacing)); then configure_routing "$old_ip/$old_prefix"; else configure_routing; fi
+    fi
+    [[ $(primary_ipv4) == "$MGMT_IP" ]] || die 'Проверьте исходящий адрес после настройки входа.'
+    if ((replacing)); then
+        service_started=1
+        systemctl stop remna-address.service
+        if [[ $NETWORK_MODE == single ]]; then
+            unit_installed=1
+            systemctl disable remna-address.service
+            rm -f -- "$address_unit" "$docker_dropin"
+            if ((WS)); then rm -f -- "$nginx_dropin"; fi
+            systemctl daemon-reload
+        fi
+    fi
+    if [[ $NETWORK_MODE == dual ]]; then unit_installed=1 service_started=1; fi
+}
+
+commit_reinstall() {
+    settings > "$WORK_DIR/settings.new"
+    mv -f "$WORK_DIR/settings.new" "$STATE_DIR/settings.conf"
+    settings_committed=1
+    commit_routing
+    trap - EXIT
+    ok "Параметры сохранены. Address: $MGMT_IP, порт $NODE_PORT. Клиентский вход: $CLIENT_IP."
+    if [[ $MGMT_IP != "$old_mgmt" || $NODE_PORT != "${prior[NODE_PORT]}" ]]; then warn 'Обновите Address и порт ноды в панели.'; fi
+    if [[ $CLIENT_IP != "$old_ip" ]]; then warn 'Обновите клиентский адрес или DNS. Прежние адреса из ОС не удалялись.'; fi
+}
+
+reinstall_node() (
+    local primary
+    old_mgmt=${prior[MGMT_IP]} old_ip=${prior[CLIENT_IP]} old_prefix=${prior[CLIENT_PREFIX]} old_iface=${prior[CLIENT_IFACE]}
+    new_ip=$CLIENT_IP new_prefix=$CLIENT_PREFIX
+    begin_network_change
+    [[ $IFACE == "${prior[IFACE]}" ]] || die 'Для смены сетевой карты сначала настройте сеть VPS отдельно.'
+    if [[ ${prior[NETWORK_MODE]} == dual && $old_iface != "$CLIENT_IFACE" ]]; then die 'Смена карты B требует отдельной настройки сети.'; fi
+    if [[ ${prior[NETWORK_MODE]} == dual && $MGMT_IP == "$old_ip" ]]; then die 'Не используйте прежний клиентский B для управления. Нужен отдельный IP A.'; fi
+    if [[ $NETWORK_MODE == dual && $CLIENT_IP != "$old_ip" ]]; then check_replacement_ip "$CLIENT_IP" "$CLIENT_PREFIX"; fi
+    if [[ $NETWORK_MODE == dual && $CLIENT_IFACE != "$IFACE" && -z $(address_info "$CLIENT_IP") ]]; then
+        die 'На второй карте закрепите клиентский адрес в ОС перед повторной установкой.'
+    fi
+    primary=$(primary_ipv4)
+    valid_node_ip "$primary" || die "Не найден основной маршрут через $IFACE."
+    plan_source_route "$MGMT_IP" "$primary"
+    if [[ $OVERRIDE_SOURCE == 0 ]] || ! confirm_reinstall; then log 'Изменения отменены.'; return; fi
+    if [[ $MGMT_IP != "$old_mgmt" && $OVERRIDE_SOURCE != 1 ]]; then verify_host_egress; fi
+    PHASE=preflight
+    stage_reinstall
+    if ((WS)) && [[ $WS_DOMAIN != "${prior[WS_DOMAIN]}" || $TCP_DOMAIN != "${prior[TCP_DOMAIN]}" ]]; then check_dns; fi
+    install_dependencies
+    trap 'rollback_node_ips "$?"' EXIT
+    apply_reinstall_network
+    PHASE=dns
+    system_dns apply
+    if ((WS)); then configs_installed=1; fi
+    install_core
+    if ((shaper_moved_for_edit)); then
+        shaper_moved=1
+        configure_shaper
+    fi
+    summary_committed=1
+    run_components
+    PHASE=cli
+    install_cli
+    finish_install
+)
+
 install_node() {
     open_session
     if [[ $ONLY == cli ]]; then PHASE=cli; install_cli; return; fi
@@ -5557,6 +5961,10 @@ install_node() {
     fi
     if [[ $ONLY == warp || $ONLY == psiphon ]]; then check_local_mount; fi
     select_components
+    if ((EDIT_INSTALL)); then
+        reinstall_node
+        return
+    fi
     if [[ $MODE == install ]]; then
         section 'Подготовка и установка'
         PHASE=preflight
@@ -5612,8 +6020,9 @@ main() {
         return
     fi
     if [[ ${1:-} == --install ]]; then
-        (($# == 1)) || die '--install запускает мастер без дополнительных параметров'
         shift
+        if [[ $# == 1 && $1 == --edit ]]; then EDIT_INSTALL=1; shift; fi
+        (($# == 0)) || die '--install принимает только --edit для изменения сохранённых параметров'
     fi
     parse_args "$@"
     init_ui
