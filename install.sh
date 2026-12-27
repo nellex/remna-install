@@ -47,7 +47,7 @@ readonly SHAPER_DIR=$STATE_DIR/shaper SHAPER_UNIT=/etc/systemd/system/remna-shap
 readonly COMPOSE_BINARY_URL=https://github.com/docker/compose/releases/download/v2.40.3/docker-compose-linux-x86_64
 readonly COMPOSE_BINARY_SHA256=dba9d98e1ba5bfe11d88c99b9bd32fc4a0624a30fafe68eea34d61a3e42fd372
 NETWORK_MODE='' NAME='' MGMT_IP='' CLIENT_IP='' CLIENT_PREFIX='' IFACE='' CLIENT_IFACE='' WS_DOMAIN='' TCP_DOMAIN='' WS_PATH='' EMAIL=''
-SECOND_IP='' SECOND_PREFIX=''
+NEW_MGMT_IP='' SECOND_IP='' SECOND_PREFIX=''
 ROUTING='' CLIENT_GATEWAY='' ROUTE_BACKUP=''
 OS_CODENAME='' OS_NAME=''
 NODE_PORT='' HTTP_PORT='' WS_PORT='' TCP_PORT=''
@@ -236,10 +236,13 @@ SECRET_KEY и ссылка VLESS видны при вводе. Не включа
                          нужны --client-ip IP и (если IP ещё не настроен) --client-prefix N;
                          с nginx сначала направьте оба домена на IP B; с --no-ws
                          перенос опубликованных портов пересоздаёт контейнер
-                         replace-ip: заменить входящий B в dual, сохранив A и политику шейпера.
-                         --client-ip IP [--client-prefix N], по SSH подключайтесь к A.
-                         Старый адрес и DNS не удаляются. После проверки переключите DNS.
-                         Публичные порты Docker и host: разрыв соединений при пересоздании.
+                         replace-ip: --mgmt-ip IP для смены A (API и DIRECT) и/или
+                         --client-ip IP [--client-prefix N] для смены B в dual.
+                         Новый A уже должен быть основным IPv4 ОС. Подключайтесь по SSH
+                         к новому A или через консоль. В single вместе с A меняется вход.
+                         При смене A нода пересоздаётся: обновите Address в панели вручную.
+                         Смена только B прерывает соединения в host и при публичных портах Docker.
+                         Старые адреса не удаляются. После смены входа обновите DNS.
                          (--only warp принимает те же условия, что --warp)
 
 С nginx клиентские порты 80/443 фиксированы. Без него входы и TLS задаёт профиль панели.
@@ -304,7 +307,9 @@ parse_args() {
             *) die "неизвестный параметр $1" ;;
         esac
         case $1 in
-            --name) NAME=$2 ;; --ip-mode) NETWORK_MODE=$2 ;; --mgmt-ip) MGMT_IP=$2 ;; --client-ip) CLIENT_IP=$2 ;;
+            --name) NAME=$2 ;; --ip-mode) NETWORK_MODE=$2 ;;
+            --mgmt-ip) [[ -z $MGMT_IP ]] || die 'повторный параметр --mgmt-ip'; MGMT_IP=$2 ;;
+            --client-ip) [[ -z $CLIENT_IP ]] || die 'повторный параметр --client-ip'; CLIENT_IP=$2 ;;
             --client-prefix) CLIENT_PREFIX=$2 ;; --interface) IFACE=$2 ;;
             --client-gateway) CLIENT_GATEWAY=$2 ;;
             --ws-domain) WS_DOMAIN=$2 ;; --tcp-domain) TCP_DOMAIN=$2 ;;
@@ -349,11 +354,17 @@ parse_args() {
             die '--inbound-ports доступен при установке, с --render или --only ports'
         fi
         if [[ $ONLY == second-ip || $ONLY == replace-ip ]]; then
-            [[ -z $NETWORK_MODE$NAME$MGMT_IP$IFACE$WS_DOMAIN$TCP_DOMAIN$WS_PATH$NODE_PORT$HTTP_PORT$WS_PORT$TCP_PORT$EMAIL$SECRET_FILE ]] ||
-                die "--only $ONLY принимает только параметры IP B и маршрутизации"
-            [[ -n $CLIENT_IP ]] || die "--only $ONLY требует --client-ip IP B"
-            SECOND_IP=$CLIENT_IP SECOND_PREFIX=$CLIENT_PREFIX
-            CLIENT_IP='' CLIENT_PREFIX=''
+            [[ -z $NETWORK_MODE$NAME$IFACE$WS_DOMAIN$TCP_DOMAIN$WS_PATH$NODE_PORT$HTTP_PORT$WS_PORT$TCP_PORT$EMAIL$SECRET_FILE ]] ||
+                die "--only $ONLY принимает только адреса и параметры маршрутизации"
+            if [[ $ONLY == second-ip ]]; then
+                [[ -z $MGMT_IP ]] || die '--only second-ip принимает только параметры IP B и маршрутизации'
+                [[ -n $CLIENT_IP ]] || die '--only second-ip требует --client-ip IP B'
+            else
+                [[ -n $MGMT_IP$CLIENT_IP ]] || die '--only replace-ip требует --client-ip IP B и/или --mgmt-ip IP A'
+                [[ -n $CLIENT_IP || -z $CLIENT_PREFIX$CLIENT_GATEWAY$ROUTING ]] || die 'Для параметров IP B нужен --client-ip.'
+            fi
+            NEW_MGMT_IP=$MGMT_IP SECOND_IP=$CLIENT_IP SECOND_PREFIX=$CLIENT_PREFIX
+            MGMT_IP='' CLIENT_IP='' CLIENT_PREFIX=''
         else
             [[ -z $NETWORK_MODE$NAME$MGMT_IP$CLIENT_IP$CLIENT_PREFIX$IFACE$WS_DOMAIN$TCP_DOMAIN$WS_PATH$NODE_PORT$HTTP_PORT$EMAIL$SECRET_FILE &&
                 ( $MODE == profile || -z $WS_PORT$TCP_PORT ) ]] ||
@@ -2176,7 +2187,7 @@ EOF
     fi
     if [[ -n $WARP_JSON ]]; then printf 'warp-out: WireGuard, приватный ключ хранится только на VPS.\n'; fi
     if [[ -n $SOCKS_GATEWAY ]]; then printf 'psiphon-out: SOCKS5 %s:1080, правила только для TCP.\n' "$SOCKS_GATEWAY"; fi
-    printf 'Повтор этапа: --only logs|warp|psiphon|optimize|xanmod|second-ip|routing|dns. После применения в панели: --check.\n'
+    printf 'Повтор этапа: --only logs|warp|psiphon|optimize|xanmod|second-ip|replace-ip|routing|dns. После применения в панели: --check.\n'
 }
 
 # Only the automatic terminal report uses the frame. Keep --summary, --render
@@ -2386,8 +2397,17 @@ systemctl reload nginx
 HOOK
 }
 
+check_free_binding() {
+    local address=$1 binding=$2 flag=-ltn sockets
+    if [[ $binding == */udp ]]; then flag=-lun; fi
+    sockets=$(ss -H "$flag" "sport = :${binding%/*}")
+    if awk -v ip="$address" '{addr=$4; sub(/:[0-9]+$/, "", addr); if (addr==ip || addr=="*" || addr=="0.0.0.0" || addr=="[::]") busy=1} END {exit !busy}' <<< "$sockets"; then
+        die "порт $binding на $address уже занят"
+    fi
+}
+
 check_free_inbounds() {
-    local item binding flag sockets address
+    local item binding address
     local -a items
     [[ $INBOUND_PORTS != host && $INBOUND_PORTS != none ]] || return 0
     IFS=, read -r -a items <<< "$INBOUND_PORTS"
@@ -2399,12 +2419,7 @@ check_free_inbounds() {
             [[ $ONLY != second-ip && $ONLY != replace-ip ]] || continue
             address=127.0.0.1
         fi
-        flag=-ltn
-        if [[ $binding == */udp ]]; then flag=-lun; fi
-        sockets=$(ss -H "$flag" "sport = :${binding%/*}")
-        if awk -v ip="$address" '{addr=$4; sub(/:[0-9]+$/, "", addr); if (addr==ip || addr=="*" || addr=="0.0.0.0" || addr=="[::]") busy=1} END {exit !busy}' <<< "$sockets"; then
-            die "порт $binding на $address уже занят"
-        fi
+        check_free_binding "$address" "$binding"
     done
 }
 
@@ -3621,6 +3636,10 @@ rollback_deploy() {
         restore_file "$WORK_DIR/previous.yaml" "$NODE_DIR/compose.yaml" 600
     fi
     if [[ -s $WORK_DIR/previous.yaml || -s $WORK_DIR/previous.env ]]; then
+        if [[ -f $WORK_DIR/bridge-moved ]] && ! rebuild_node_bridge "$old_mgmt"; then
+            warn 'Не удалось восстановить прежнюю сеть Docker. Проверьте сеть ноды и compose.yaml.'
+            exit "$rc"
+        fi
         if ! compose up -d --no-deps --wait --wait-timeout 30 remnanode || ! wait_listener "$NODE_PORT" 30; then
             warn 'Прежний API не ответил. Проверьте docker logs remnanode; перезагрузка запрещена.'
         fi
@@ -3667,6 +3686,10 @@ deploy_node() (
     fi
     if [[ $envfile != "$NODE_DIR/.env" ]]; then install -m 600 "$envfile" "$NODE_DIR/.env"; fi
     if ! cmp -s "$file" "$candidate"; then install -m 600 "$candidate" "$file"; fi
+    if [[ -n $NEW_MGMT_IP && $INBOUND_PORTS != host ]]; then
+        : > "$WORK_DIR/bridge-moved"
+        rebuild_node_bridge "$MGMT_IP"
+    fi
     compose up -d --no-deps --wait --wait-timeout 30 remnanode
     wait_listener "$NODE_PORT" 30 || die 'API RemnaNode не открыл порт. Проверьте SECRET_KEY и docker logs remnanode.'
     if [[ $INBOUND_PORTS == host ]]; then verify_host_api; fi
@@ -4870,6 +4893,116 @@ change_ports() (
     show_summary
 )
 
+# Docker cannot change host_ipv4 on an existing bridge. Keep its exact private
+# subnet and gateway (including the Psiphon listener), not Docker's next pool.
+prepare_management_move() {
+    local peers network=${NAME}_exit
+    check_free_binding "$NEW_MGMT_IP" "$NODE_PORT/tcp"
+    if [[ $INBOUND_PORTS == host ]]; then return; fi
+    peers=$(docker ps -a --filter "network=$network" --format '{{.Names}}')
+    [[ -z $peers || $peers == remnanode ]] || die "В сети $network есть другие контейнеры. Перенос отменён."
+    docker network inspect "$network" | python3 -I -c '
+import ipaddress, json, sys
+network, old, gateway, ws = sys.argv[1:]
+[n] = json.load(sys.stdin)
+options = {"com.docker.network.host_ipv4": old}
+if ws == "0":
+    options["com.docker.network.bridge.name"] = "remna-node0"
+ipam = n["IPAM"]
+if (n["Name"] != network or n["Driver"] != "bridge" or n["Options"] != options or
+    n["Internal"] or n["EnableIPv6"] or ipam["Driver"] != "default" or len(ipam["Config"]) != 1 or
+    any(c["Name"] != "remnanode" for c in n["Containers"].values())):
+    sys.exit("Изменена сеть Docker или к ней подключён чужой контейнер. Перенос отменён.")
+[pool] = ipam["Config"]
+if set(pool) != {"Subnet", "Gateway"} or (gateway and pool["Gateway"] != gateway):
+    sys.exit("Проверьте подсеть и шлюз Docker перед сменой IP A.")
+print(ipaddress.IPv4Network(pool["Subnet"]), ipaddress.IPv4Address(pool["Gateway"]))
+' "$network" "$MGMT_IP" "$SOCKS_GATEWAY" "$WS" > "$WORK_DIR/bridge"
+}
+
+rebuild_node_bridge() {
+    local address=$1 network=${NAME}_exit subnet gateway id owner
+    local -a options=()
+    read -r subnet gateway < "$WORK_DIR/bridge" || return 1
+    if ((!WS)); then options+=(--opt com.docker.network.bridge.name=remna-node0); fi
+    # Rollback can run after removal but before recreation. Never remove a
+    # foreign network that has appeared under the same name in the meantime.
+    if owner=$(docker network inspect -f '{{.Id}} {{index .Labels "com.docker.compose.project"}}:{{index .Labels "com.docker.compose.network"}}' "$network" 2>/dev/null); then
+        [[ ${owner#* } == remna-node:egress ]] || return 1
+        id=${owner%% *}
+        compose rm --stop --force remnanode || return 1
+        docker network rm "$id" >/dev/null || return 1
+    fi
+    docker network create --driver bridge --subnet "$subnet" --gateway "$gateway" \
+        --label com.docker.compose.project=remna-node --label com.docker.compose.network=egress \
+        --opt "com.docker.network.host_ipv4=$address" "${options[@]}" "$network" >/dev/null
+}
+
+publish_management_ip() {
+    local state
+    render_compose > "$WORK_DIR/compose.yaml"
+    deploy_node
+    verify_install
+    if [[ -n $SOCKS_GATEWAY ]]; then verify_psiphon "$SOCKS_GATEWAY"; fi
+    # A fresh container may be waiting for the panel to learn its new API
+    # address. Rolling back to the revoked A would prevent that reconnection.
+    state=$(docker exec remnanode /command/s6-svstat -o up,exitcode,signum /run/service/xray)
+    case $state in
+        'true '*)
+            if ((WS)); then
+                if ! wait_listener "$WS_PORT" 10 || ! wait_listener "$TCP_PORT" 10; then die 'Xray не восстановил входы WS/TCP.'; fi
+                check_ws_upgrade
+            else
+                check_inbound_listeners
+            fi
+            reconcile_outbounds check ;;
+        'false 0 -1'|'false -1 -1')
+            OUTBOUND_STATE=waiting
+            warn 'Xray ещё не запущен. Клиентский вход не проверен: обновите адрес ноды в панели и выполните --check.' ;;
+        *) die "Ошибка Xray после смены IP A (s6: $state). Проверьте журнал ноды." ;;
+    esac
+}
+
+# A is owned by the OS/provider. Never add an address or replace a default
+# route based on SSH_CONNECTION; use it only to guard the active session.
+plan_management_ip() {
+    local local_ip route primary info observed
+    read -r _ _ local_ip _ <<< "${SSH_CONNECTION:-}"
+    if [[ -n $local_ip && $NETWORK_MODE == dual && ( $local_ip == "$CLIENT_IP" || $local_ip == "$SECOND_IP" ) ]]; then
+        die 'Для замены подключитесь по SSH к IP A, не к клиентскому адресу, или используйте консоль провайдера.'
+    fi
+    route=$(ip -4 route get 1.1.1.1) || die 'Не найден основной маршрут IPv4. Проверьте сеть у хостера.'
+    primary=$(awk -v dev="$IFACE" '{for(i=1;i<NF;i++){if($i=="dev") d=$(i+1); if($i=="src") a=$(i+1)}} END{if(d==dev) print a}' <<< "$route")
+    valid_node_ip "$primary" || die "Не найден основной исходящий IPv4 на $IFACE. Сначала настройте сеть в ОС."
+    if [[ -n $NEW_MGMT_IP ]]; then
+        valid_node_ip "$NEW_MGMT_IP" || die 'Некорректный новый IP A.'
+        [[ $NEW_MGMT_IP != "$MGMT_IP" ]] || die 'Этот IP A уже сохранён. При смене только B не задавайте --mgmt-ip.'
+        [[ $NEW_MGMT_IP == "$primary" ]] || die "Основной исходящий IPv4 на $IFACE — $primary. Сначала настройте новый IP A в ОС."
+    fi
+    if [[ ( $primary == "$CLIENT_IP" && $NETWORK_MODE == dual ) || $primary == "$SECOND_IP" ]]; then
+        die 'IP B должен отличаться от основного IP A. Проверьте исходящий маршрут.'
+    fi
+    [[ -z $local_ip || $local_ip == "$primary" ]] || die "Подключитесь по SSH к IP A ($primary) или используйте консоль провайдера."
+    info=$(address_info "$primary")
+    [[ $info == "$IFACE "* && $info != *$'\n'* ]] || die "Нужна единственная привязка IP A $primary на $IFACE."
+    if [[ $primary == "$MGMT_IP" ]]; then return; fi
+    if [[ -z $NEW_MGMT_IP ]]; then
+        warn "Сохранённый IP A: $MGMT_IP. Основной IP в ОС: $primary ($IFACE)."
+        if ((NON_INTERACTIVE)); then die "Для совместной замены подтвердите новый A: добавьте --mgmt-ip $primary"; fi
+        choose adopt 'Заменить также IP A для API и DIRECT? Контейнер будет пересоздан' нет
+        if ((!adopt)); then return; fi
+        NEW_MGMT_IP=$primary
+    fi
+    [[ $primary != "$SOCKS_GATEWAY" ]] || die 'IP A не должен совпадать со шлюзом Psiphon.'
+    if [[ $NETWORK_MODE == single ]]; then
+        new_ip=$primary new_prefix=${info#* }
+    fi
+    observed=$(curl -q --noproxy '*' -4fsS --max-time 10 https://checkip.amazonaws.com) || die 'Не удалось проверить внешний IPv4 хоста. Настройки не изменены.'
+    [[ $observed == "$primary" ]] || die "Внешний IPv4 хоста не совпадает с новым IP A $primary. Проверьте NAT и маршруты."
+    log "IP A: $MGMT_IP → $primary ($IFACE). API: $primary:$NODE_PORT, выход DIRECT: $primary."
+    warn 'Разрешите порт API на новом A только для панели. Укажите новый Address ноды в панели, иначе Xray может ждать профиль.'
+}
+
 check_replacement_ip() {
     python3 -I - "$1/$2" "$CLIENT_IFACE" "$MGMT_IP" "$IFACE" <<'PY'
 import ipaddress, json, subprocess, sys
@@ -4919,12 +5052,12 @@ check_address_owner() {
     systemctl is-enabled --quiet remna-address.service || die 'remna-address.service не включена в автозапуск.'
 }
 
-rollback_client_ip() {
+rollback_node_ips() {
     local status=$1
     trap - EXIT
     if ((status == 0)); then exit 0; fi
     set +e
-    warn "Перенос не завершён. Восстанавливаю прежнюю конфигурацию ($old_ip)."
+    warn "Перенос не завершён. Восстанавливаю прежнюю конфигурацию (A: $old_mgmt, вход: $old_ip)."
     if [[ -d $WORK_DIR/old-shaper ]]; then
         systemctl stop remna-shaper.service
         if ! mv -T "$SHAPER_DIR" "$WORK_DIR/rejected-shaper" || ! mv -T "$WORK_DIR/old-shaper" "$SHAPER_DIR"; then
@@ -4960,13 +5093,17 @@ rollback_client_ip() {
         systemctl start remna-shaper.service || warn 'Проверьте восстановление шейпера.'
     fi
     if ((configs_installed)); then
+        if ((!nginx_active)); then systemctl stop nginx; fi
         install -m 644 "$http_backup" "$http_conf"
         install -m 644 "$stream_backup" "$stream_conf"
-        if ! nginx -t || ! systemctl reload nginx; then
+        if ((nginx_active)) && { ! nginx -t || ! systemctl reload nginx; }; then
             warn 'Не удалось вернуть старые конфиги nginx. Проверьте nginx -t.'
         fi
     fi
     rollback_publications
+    if [[ -n $NEW_MGMT_IP && -z $(address_info "$old_mgmt") ]]; then
+        warn 'Хостер уже снял прежний A. Скрипт не назначает его заново; старый API может быть недоступен.'
+    fi
     if ((address_added)); then
         ip address del "$new_ip/$new_prefix" dev "$CLIENT_IFACE" 2>/dev/null ||
             warn "Не удалось удалить добавленный $new_ip/$new_prefix с интерфейса $CLIENT_IFACE"
@@ -4975,38 +5112,10 @@ rollback_client_ip() {
     exit "$status"
 }
 
-# With nginx, move the listeners without touching RemnaNode. With published
-# container ports, Docker has to recreate the container to change the host IP.
-move_client_ip() (
-    # EXIT must still see these after errexit unwinds local variables. All
-    # assignments are private to this subshell, including the commit flags.
-    new_ip=$SECOND_IP new_prefix=$SECOND_PREFIX old_ip=$CLIENT_IP old_prefix=$CLIENT_PREFIX old_iface=$CLIENT_IFACE
-    replacing=0 was_active=0 shaper_moved=0
-    http_conf=/etc/nginx/conf.d/remna-node.conf
-    stream_conf=/etc/nginx/stream-conf.d/remna-node.conf
-    address_unit=/etc/systemd/system/remna-address.service
-    nginx_dropin=/etc/systemd/system/nginx.service.d/remna-address.conf
-    docker_dropin=/etc/systemd/system/docker.service.d/remna-address.conf
-    address_added=0 unit_installed=0 service_started=0
-    configs_installed=0 settings_committed=0 summary_committed=0
-    http_backup=$WORK_DIR/second-ip.http.old
-    stream_backup=$WORK_DIR/second-ip.stream.old
-    settings_backup=$WORK_DIR/settings.old summary_backup=$WORK_DIR/summary.old
-    local info existing_iface existing_prefix path local_ip confirm='' live
-    local -a owned=("$address_unit" "$docker_dropin")
-
-    if [[ $ONLY == replace-ip ]]; then
-        replacing=1
-        [[ $NETWORK_MODE == dual ]] || die 'Замена B доступна только в dual. Для single используйте --only second-ip.'
-        read -r _ _ local_ip _ <<< "${SSH_CONNECTION:-}"
-        [[ -z $local_ip || $local_ip == "$MGMT_IP" ]] || die 'Для замены B подключитесь по SSH к IP A или используйте консоль провайдера.'
-        [[ $(address_info "$MGMT_IP") == "$IFACE "* ]] || die 'Не найден IP A на сохранённом интерфейсе.'
-    else
-        [[ $NETWORK_MODE == single ]] || die 'Для замены существующего B используйте --only replace-ip.'
-        [[ ! -e $SHAPER_DIR ]] || die 'Перед переходом с single снимите лимит: --only shaper --limit off.'
-    fi
+plan_client_ip() {
+    local info existing_prefix
     valid_node_ip "$new_ip" || die 'некорректный новый IP B'
-    [[ $new_ip != "$MGMT_IP" ]] || die 'IP B должен отличаться от IP A'
+    [[ $new_ip != "$MGMT_IP" && $new_ip != "$NEW_MGMT_IP" ]] || die 'IP B должен отличаться от IP A'
     [[ $new_ip != "$old_ip" ]] || die 'Этот IP B уже сохранён. Для диагностики используйте --check.'
     [[ $new_ip != "$SOCKS_GATEWAY" ]] || die 'IP B не должен совпадать со шлюзом Psiphon.'
     info=$(address_info "$new_ip")
@@ -5029,32 +5138,77 @@ move_client_ip() (
     fi
     [[ $new_prefix =~ ^([1-9]|[12][0-9]|3[0-2])$ ]] || die 'префикс IP B: 1–32'
     if ((replacing)); then
-        check_replacement_ip "$new_ip" "$new_prefix"
-        log "IP B: $old_ip/$old_prefix → $new_ip/$new_prefix ($old_iface). API и выход: $MGMT_IP."
+        MGMT_IP=${NEW_MGMT_IP:-$MGMT_IP} check_replacement_ip "$new_ip" "$new_prefix"
+        log "IP B: $old_ip/$old_prefix → $new_ip/$new_prefix ($old_iface). API и выход: ${NEW_MGMT_IP:-$MGMT_IP}."
         if [[ -z $existing_iface ]]; then warn 'Используйте только адрес, выделенный и направленный провайдером на эту VPS.'; fi
-        if [[ $INBOUND_PORTS == host ]] || ((${#INBOUNDS[@]})); then
-            warn 'Пересоздание RemnaNode прервёт подключения. В host нужен loopback или listen=env:REMNA_CLIENT_IP.'
+    fi
+}
+
+# Keep the API, DIRECT and client bindings in a single transaction. EXIT needs
+# the state after errexit unwinds locals, so rollback data lives in this subshell.
+move_node_ips() (
+    new_ip=${SECOND_IP:-$CLIENT_IP} new_prefix=$CLIENT_PREFIX
+    old_ip=$CLIENT_IP old_prefix=$CLIENT_PREFIX old_iface=$CLIENT_IFACE old_mgmt=$MGMT_IP
+    replacing=0 was_active=0 shaper_moved=0
+    http_conf=/etc/nginx/conf.d/remna-node.conf
+    stream_conf=/etc/nginx/stream-conf.d/remna-node.conf
+    address_unit=/etc/systemd/system/remna-address.service
+    nginx_dropin=/etc/systemd/system/nginx.service.d/remna-address.conf
+    docker_dropin=/etc/systemd/system/docker.service.d/remna-address.conf
+    address_added=0 unit_installed=0 service_started=0
+    configs_installed=0 settings_committed=0 summary_committed=0
+    http_backup=$WORK_DIR/second-ip.http.old
+    stream_backup=$WORK_DIR/second-ip.stream.old
+    settings_backup=$WORK_DIR/settings.old summary_backup=$WORK_DIR/summary.old
+    local existing_iface='' path confirm='' adopt='' live=false move_inbound=0 question
+    local -a owned=("$address_unit" "$docker_dropin")
+    if [[ $ONLY == replace-ip ]]; then
+        replacing=1
+        [[ -z $SECOND_IP || $NETWORK_MODE == dual ]] || die 'Замена B доступна только в dual. В single задайте --mgmt-ip для общего адреса.'
+        plan_management_ip
+        if [[ $adopt == 0 ]]; then log 'Изменения отменены.'; return; fi
+    else
+        [[ $NETWORK_MODE == single ]] || die 'Для замены существующего B используйте --only replace-ip.'
+        [[ ! -e $SHAPER_DIR ]] || die 'Перед переходом с single снимите лимит: --only shaper --limit off.'
+    fi
+    if [[ -n $SECOND_IP ]]; then
+        new_prefix=$SECOND_PREFIX
+        plan_client_ip
+    fi
+    if [[ $new_ip != "$old_ip" ]]; then move_inbound=1; fi
+    if ((replacing)); then
+        if [[ -n $NEW_MGMT_IP || $INBOUND_PORTS == host ]] || ((${#INBOUNDS[@]})); then
+            warn 'Пересоздание RemnaNode прервёт подключения.'
+            if [[ $INBOUND_PORTS == host ]]; then warn 'В host нужен loopback или listen=env:REMNA_CLIENT_IP.'; fi
         fi
-        if [[ -e $SHAPER_DIR || -e $SHAPER_UNIT ]]; then
+        if ((move_inbound)) && [[ -e $SHAPER_DIR || -e $SHAPER_UNIT ]]; then
             warn 'Шейпер будет перенесён. Счётчики квот начнутся заново.'
         fi
         if ((!NON_INTERACTIVE)); then
-            choose confirm 'Переключить вход на новый IP B? DNS и старый адрес останутся без изменений' нет
+            question='Переключить вход на новый IP B? DNS и старый адрес останутся без изменений'
+            if [[ -n $NEW_MGMT_IP ]]; then question='Применить новые адреса и пересоздать RemnaNode? DNS и панель не меняются'; fi
+            choose confirm "$question" нет
             if ((!confirm)); then log 'Изменения отменены.'; return; fi
         fi
-        if systemctl is-active --quiet remna-address.service; then was_active=1; fi
-        if [[ -e $SHAPER_DIR || -L $SHAPER_DIR || -e $SHAPER_UNIT || -L $SHAPER_UNIT ]]; then
+        if [[ -n $SECOND_IP ]] && systemctl is-active --quiet remna-address.service; then was_active=1; fi
+        if ((move_inbound)) && [[ -e $SHAPER_DIR || -L $SHAPER_DIR || -e $SHAPER_UNIT || -L $SHAPER_UNIT ]]; then
             check_shaper_owner
             shaper_status
             load_shaper_limit
         fi
     fi
     systemctl is-active --quiet docker || die 'docker не запущен; переход отменён'
-    if ((WS)); then
+    if ((WS && move_inbound)); then
         owned+=("$nginx_dropin")
         [[ -s $http_conf && ! -L $http_conf && -s $stream_conf && ! -L $stream_conf ]] ||
             die 'не найдены конфиги nginx этой установки'
-        systemctl is-active --quiet nginx || die 'nginx не запущен; переход отменён'
+        if systemctl is-active --quiet nginx; then
+            nginx_active=1
+        elif [[ -n $NEW_MGMT_IP ]]; then
+            nginx_active=0
+        else
+            die 'nginx не запущен; переход отменён'
+        fi
         render_http > "$WORK_DIR/second-ip.http-single.expected"
         render_stream > "$WORK_DIR/second-ip.stream-single.expected"
         cmp -s "$http_conf" "$WORK_DIR/second-ip.http-single.expected" ||
@@ -5063,15 +5217,20 @@ move_client_ip() (
             die 'stream-конфиг nginx изменён вручную; переход отменён'
         install -m 600 "$http_conf" "$http_backup"
         install -m 600 "$stream_conf" "$stream_backup"
-    else
+    fi
+    if [[ -n $NEW_MGMT_IP || $WS == 0 ]]; then
         check_managed_compose
-        live=$(docker exec remnanode /command/s6-svstat -o up /run/service/xray)
-        [[ $live == true || $live == false ]] || die 'Не удалось определить состояние Xray.'
         if ((replacing)); then
             verify_node_image
-            check_local_mount
             render_local_outbounds > "$WORK_DIR/expected-outbounds.json"
             cmp -s "$WORK_DIR/expected-outbounds.json" "$NODE_DIR/xray-local/$LOCAL_OUTBOUNDS" || die 'Проверьте сохранённые локальные выходы.'
+        fi
+        if [[ -n $NEW_MGMT_IP ]]; then
+            prepare_management_move
+        else
+            live=$(docker exec remnanode /command/s6-svstat -o up /run/service/xray)
+            [[ $live == true || $live == false ]] || die 'Не удалось определить состояние Xray.'
+            if ((replacing)); then check_local_mount; fi
         fi
     fi
     if ((!replacing)); then
@@ -5083,12 +5242,13 @@ move_client_ip() (
     fi
 
     # Render all candidates before touching live services.
-    NETWORK_MODE=dual
+    if ((!replacing)); then NETWORK_MODE=dual; fi
+    MGMT_IP=${NEW_MGMT_IP:-$MGMT_IP}
     CLIENT_IP=$new_ip
     CLIENT_PREFIX=$new_prefix
     validate_settings
     render_all "$WORK_DIR"
-    if ((replacing)); then
+    if ((replacing)) && [[ -n $SECOND_IP ]]; then
         CLIENT_IP=$old_ip CLIENT_PREFIX=$old_prefix check_address_owner
         if [[ $CLIENT_IFACE == "$IFACE" && -n $ROUTING$CLIENT_GATEWAY ]]; then
             die 'Для одной сетевой карты не нужны --client-gateway и --configure-routing.'
@@ -5098,14 +5258,14 @@ move_client_ip() (
         fi
     fi
     stage_publications
-    if (( ! WS )); then check_free_inbounds; fi
+    if (( ! WS && move_inbound )); then check_free_inbounds; fi
     if [[ -n $LIMIT ]]; then
         render_shaper "$WORK_DIR/shaper"
         build_shaper
     fi
 
-    trap 'rollback_client_ip "$?"' EXIT
-    if [[ -z $existing_iface ]]; then
+    trap 'rollback_node_ips "$?"' EXIT
+    if [[ -n $SECOND_IP && -z $existing_iface ]]; then
         ip address add "$new_ip/$new_prefix" dev "$CLIENT_IFACE"
         address_added=1
     fi
@@ -5114,9 +5274,17 @@ move_client_ip() (
         ip -4 route get 1.1.1.1 | awk -v ip="$MGMT_IP" '{for (i=1;i<NF;i++) if ($i=="src" && $(i+1)==ip) ok=1} END {exit !ok}' ||
             die 'После добавления IP B основной исходящий адрес должен остаться IP A.'
     fi
-    if ((replacing)); then configure_routing "$old_ip/$old_prefix"; else configure_routing; fi
+    if [[ -n $SECOND_IP ]]; then
+        if ((replacing)); then configure_routing "$old_ip/$old_prefix"; else configure_routing; fi
+    elif [[ $CLIENT_IFACE != "$IFACE" ]]; then
+        routing_plan check
+    fi
     PHASE=$ONLY
-    if ((replacing)); then
+    if [[ -z $SECOND_IP ]]; then
+        if [[ $NETWORK_MODE == dual ]]; then
+            systemctl is-active --quiet remna-address.service || die 'Служба IP B неактивна. Проверьте B или замените оба адреса вместе.'
+        fi
+    elif ((replacing)); then
         service_started=1
         systemctl stop remna-address.service
         unit_installed=1
@@ -5134,12 +5302,16 @@ move_client_ip() (
         configure_shaper
     fi
 
-    if ((WS)); then
+    if ((WS && move_inbound)); then
         configs_installed=1
         install -m 644 "$WORK_DIR/http.conf" "$http_conf"
         install -m 644 "$WORK_DIR/stream.conf" "$stream_conf"
         nginx -t
-        systemctl reload nginx
+        if ((nginx_active)); then systemctl reload nginx; else systemctl start nginx; fi
+    fi
+    if [[ -n $NEW_MGMT_IP ]]; then
+        publish_management_ip
+    elif ((WS)); then
         verify_install
         check_ws_upgrade
     else
@@ -5148,15 +5320,19 @@ move_client_ip() (
     commit_publications
     commit_routing
     trap - EXIT
-    if ((replacing)); then
-        ok "Входной IP B: $old_ip → $CLIENT_IP. IP A не менялся."
+    if [[ -n $NEW_MGMT_IP ]]; then
+        ok "IP A: $old_mgmt → $MGMT_IP. API и выход DIRECT проверены."
+        warn "В панели укажите Address: $MGMT_IP, порт $NODE_PORT. После подключения панели: remnainstall --check."
+    fi
+    if ((replacing && move_inbound)); then
+        ok "Клиентский вход: $old_ip → $CLIENT_IP."
         if ((WS)); then
             log "Переключите A-записи $WS_DOMAIN и $TCP_DOMAIN на $CLIENT_IP. После обновления DNS: remnainstall --check."
         else
             log 'Проверьте внешний прокси и профиль, обновите DNS или адрес подключения клиента. Затем: remnainstall --check.'
         fi
         warn "Старый адрес $old_ip не удалялся. Проверьте привязки в ОС перед его возвратом провайдеру."
-    else
+    elif ((!replacing)); then
         ok 'Нода переведена на два IPv4: клиентский IP B, IP A остаётся для API и выхода.'
     fi
     show_summary
@@ -5204,7 +5380,8 @@ menu_network() {
     local action value prefix gateway
     local -a args
     menu_items 'Публикации Docker / host (без nginx)' 'Перейти с одного IPv4 на два' \
-        'Заменить входящий IP B (dual)' 'Маршрутизация двух карт' 'Системный DNS'
+        'Заменить входящий IP B (dual)' 'Маршрутизация двух карт' 'Системный DNS' \
+        'Заменить основной IP A (API и выход DIRECT)'
     prompt action 'Сеть (0 — назад)' 0
     case $action in
         0) return ;;
@@ -5232,6 +5409,11 @@ menu_network() {
             fi
             menu_run "${args[@]}" ;;
         5) menu_confirm 'Проверить и настроить DNS на VPS?' || return 0; menu_run --only dns ;;
+        6)
+            log 'Укажите уже настроенный в ОС основной IP. В single на него переедет и клиентский вход.'
+            prompt value 'Новый IP A (0 — отмена)' 0
+            [[ $value != 0 ]] || return 0
+            menu_run --only replace-ip --mgmt-ip "$value" ;;
         *) warn 'Выберите пункт сети из списка.' ;;
     esac
 }
@@ -5356,7 +5538,7 @@ install_node() {
         return
     fi
     if [[ $ONLY == ports ]]; then PHASE=ports; change_ports; return; fi
-    if [[ $ONLY == second-ip || $ONLY == replace-ip ]]; then PHASE=$ONLY; move_client_ip; return; fi
+    if [[ $ONLY == second-ip || $ONLY == replace-ip ]]; then PHASE=$ONLY; move_node_ips; return; fi
     if [[ $ONLY == routing ]]; then
         configure_routing
         verify_install

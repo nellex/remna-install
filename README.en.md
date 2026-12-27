@@ -333,6 +333,24 @@ bash <(curl -fsSL https://raw.githubusercontent.com/nellex/remna-install/main/in
 
 Moving nginx does not recreate RemnaNode. Moving published ports in `--no-ws` mode recreates the container. On success, run `--check`: the old address no longer accepts clients. On rollback, restore the A records to their original IP if you changed DNS.
 
+### Replacing management IP A
+
+If the provider changed the main IPv4 address, connect over SSH **to the new A** or use the provider console. The OS must already have the address configured persistently on the same NIC and use it for egress. The installer checks the address, route and external IPv4. It does not change SSH, the primary gateway or the firewall. Allow access to the new API endpoint only from the panel.
+
+In `remnainstall` select **4 → 6 · Заменить основной IP A**. If you already selected **4 → 3** to change B, the installer reports the A mismatch and offers to move both together. The default is to cancel. With `--non-interactive`, specify the new A explicitly.
+
+```bash
+# A only. In single mode this also moves the client listener, using the OS prefix.
+remnainstall --only replace-ip --mgmt-ip 192.0.2.11
+
+# Or both addresses in dual mode. Supply B's prefix only if B is not in the OS yet.
+remnainstall --only replace-ip --mgmt-ip 192.0.2.11 --client-ip 192.0.2.30 --client-prefix 32
+```
+
+**Changing A recreates RemnaNode and interrupts connections.** The API binding and DIRECT egress move to A. Changing only A on a `dual` node leaves B, its nginx listeners and the shaper configuration alone. The Docker bridge must be dedicated to the node; the subnet and gateway are preserved.
+
+Update the node **Address** in Remnawave without changing its port. If the client address moved too, update DNS or the client endpoint. Xray may wait for the profile until the panel connects to the new API. Then run `remnainstall --check`. Rollback restores the configuration, not an address revoked by the provider.
+
 ### Replacing client IP B
 
 On an existing `dual` node connect to **IP A** or use your provider's console. In `remnainstall` choose **4 → 3 · Заменить входящий IP B**. Supply an IPv4 allocated to this VPS. A, the node key, the profile and local outbounds stay unchanged. On older versions [update the local command](#managing-an-installed-node) with `--only cli` first.
@@ -393,7 +411,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/nellex/remna-install/main/in
 | :--- | :--- |
 | `update` / `rollback` | [Change the RemnaNode image or restore the previous one](#updating-remnanode). |
 | `shaper` | [Limit bandwidth per client IPv4](#per-ip-bandwidth-limits). |
-| `replace-ip` | [Replace client IP B in dual mode](#replacing-client-ip-b). |
+| `replace-ip` | [Change management IP A or both addresses](#replacing-management-ip-a), [replace only B in dual mode](#replacing-client-ip-b). |
 | `optimize` | BBR and `fq` where supported, buffers, limits and logs. |
 | `warp` | WireGuard in Xray via [wgcf](https://github.com/ViRb3/wgcf). |
 | `psiphon` | [Private SOCKS5](https://github.com/Chara-Freedom/vps-psiphon) on the Docker gateway or `127.0.0.1` in host mode. Requires `/dev/net/tun`. |
