@@ -153,6 +153,7 @@ usage() {
 Повторная установка: remnainstall --install (прежние параметры) или --install --edit
 (изменить параметры установленной ноды с подтверждением; меню 6 → 4).
 На прежней установке: bash install.sh --only cli (добавить или обновить remnainstall).
+Обновить сам remnainstall из main: меню 6 → 6 или remnainstall --only update-cli.
 SECRET_KEY и ссылка VLESS видны при вводе. Не включайте их в скриншоты и записи терминала.
 
   --ws                   nginx, WS и TCP/TLS на 443 (по умолчанию)
@@ -223,8 +224,9 @@ SECRET_KEY и ссылка VLESS видны при вводе. Не включа
   --no-warp, --no-psiphon, --no-optimize, --no-zram, --no-xanmod
                          пропустить этап, уже установленные компоненты не удалять
   --only ЭТАП            на установленной ноде: profile, logs, warp, psiphon, optimize, xanmod,
-                         ports, second-ip, replace-ip, routing, dns, shaper, update, rollback, cli
+                         ports, second-ip, replace-ip, routing, dns, shaper, update, rollback, cli, update-cli
                          cli: установить локальную команду из этой копии, не меняя ноду
+                         update-cli: проверить install.sh на GitHub и заменить команду с подтверждением
                          shaper: мастер или --limit DL/UL [--quota MiB/SEC --penalty Mbps/SEC];
                          --limit status — проверить, --limit off — снять ограничение
                          update: обновить только RemnaNode, rollback: вернуть прошлый образ;
@@ -389,8 +391,9 @@ parse_args() {
             case $ONLY in
                 warp) WARP=1 ;; psiphon) PSIPHON=1 ;; optimize) OPTIMIZE=1 ;; xanmod) XANMOD=1 ;;
                 routing) ROUTING=1 ;;
+                update-cli) ((NON_INTERACTIVE == 0)) || die '--only update-cli требует подтверждения в терминале' ;;
                 logs|profile|ports|second-ip|replace-ip|dns|shaper|update|rollback|cli) ;;
-                *) die '--only: profile, logs, ports, warp, psiphon, optimize, xanmod, second-ip, replace-ip, routing, dns, shaper, update, rollback или cli' ;;
+                *) die '--only: profile, logs, ports, warp, psiphon, optimize, xanmod, second-ip, replace-ip, routing, dns, shaper, update, rollback, cli или update-cli' ;;
             esac
         fi
     fi
@@ -3156,15 +3159,27 @@ node_gateway() {
     printf '%s\n' "$gw"
 }
 
+psiphon_watchdog_enabled() {
+    # vps-psiphon supports an explicit --no-watchdog setting.
+    [[ ! -f /etc/default/vps-psiphon ]] || ! grep -Fxq 'WATCHDOG=0' /etc/default/vps-psiphon
+}
+
 verify_psiphon() {
-    local gateway=$1 observed
-    systemctl is-active --quiet vps-psiphon.service
-    systemctl is-active --quiet vps-psiphon-watchdog.timer
-    [[ $(node_gateway) == "$gateway" ]] || die 'шлюз изменился: повторите --only psiphon и проверьте выход через --check'
-    [[ $(ss -H -ltn 'sport = :1080' | awk '{print $4}') == "$gateway:1080" ]] ||
-        die 'ожидался только приватный слушатель Psiphon на порту 1080'
-    observed=$(socks_fetch "$gateway:1080" https://checkip.amazonaws.com)
-    valid_ipv4 "$observed" && [[ $observed != "$MGMT_IP" && $observed != "$CLIENT_IP" ]] || die 'не подтверждён выход Psiphon'
+    local gateway=$1 observed listeners
+    systemctl is-active --quiet vps-psiphon.service ||
+        die 'Psiphon: не активна vps-psiphon.service. Проверьте systemctl status vps-psiphon.service.'
+    if psiphon_watchdog_enabled; then
+        systemctl is-active --quiet vps-psiphon-watchdog.timer ||
+            die 'Psiphon: не активен vps-psiphon-watchdog.timer. Проверьте systemctl status vps-psiphon-watchdog.timer.'
+    fi
+    [[ $(node_gateway) == "$gateway" ]] || die 'Psiphon: шлюз изменился. Повторите --only psiphon и проверьте выход через --check.'
+    listeners=$(ss -H -ltn 'sport = :1080' | awk '{print $4}')
+    [[ -n $listeners ]] || die "Psiphon: нет слушателя SOCKS5 на $gateway:1080. Проверьте журнал vps-psiphon.service."
+    [[ $listeners == "$gateway:1080" ]] || die "Psiphon: порт 1080 должен слушать только на $gateway. Проверьте BIND и ss -ltn."
+    observed=$(socks_fetch "$gateway:1080" https://checkip.amazonaws.com) ||
+        die "Psiphon: запрос к checkip.amazonaws.com из сети ноды через $gateway:1080 не прошёл (код $?). Проверьте туннель и DNS."
+    valid_ipv4 "$observed" || die 'Psiphon: проверка через SOCKS5 не вернула IPv4.'
+    [[ $observed != "$MGMT_IP" && $observed != "$CLIENT_IP" ]] || die 'Psiphon: выход через SOCKS5 совпал с IP A или B ноды.'
     if [[ $MODE != check ]]; then : > "$WORK_DIR/psiphon.verified"; fi
     ok "Psiphon: SOCKS5 $gateway:1080 проверен из сети ноды"
 }
@@ -3195,9 +3210,12 @@ install_psiphon() {
             install -m 600 "$file" "$WORK_DIR/previous.psiphon"
             install -m 600 "$file" "$STATE_DIR/psiphon.previous"
             sed -i "s/^BIND=.*/BIND=$gateway/" "$file"
-            systemctl restart vps-psiphon.service
+            systemctl restart vps-psiphon.service || die 'Psiphon: служба не запустилась после смены BIND.'
         fi
-        systemctl enable --now vps-psiphon.service vps-psiphon-watchdog.timer
+        systemctl enable --now vps-psiphon.service || die 'Psiphon: не удалось запустить vps-psiphon.service.'
+        if psiphon_watchdog_enabled; then
+            systemctl enable --now vps-psiphon-watchdog.timer || die 'Psiphon: не удалось включить vps-psiphon-watchdog.timer.'
+        fi
         timeout 30 bash -c 'until ss -H -ltn "sport = :1080" | awk "{print \$4}" | grep -Fxq "$1:1080"; do sleep 1; done' _ "$gateway" || die 'Psiphon не открыл SOCKS5 на ожидаемом адресе'
     else
         [[ $ONLY != ports && -z $SOCKS_GATEWAY ]] || die 'Не найден управляемый Psiphon. Восстановите службу перед сменой сети.'
@@ -3364,6 +3382,26 @@ sync_local_outbounds() (
     local dir=$NODE_DIR/xray-local stage
     stage=$(mktemp -d "$dir/.check.XXXXXXXX")
     trap 'rm -rf -- "$stage"' EXIT
+    # A failed probe must not introduce a new SOCKS handler on the next
+    # startup. Keep the existing entry while allowing a verified WARP change.
+    if [[ " ${FAILED[*]} " == *' psiphon '* && -n $SOCKS_GATEWAY ]]; then
+        if [[ -f $dir/$LOCAL_OUTBOUNDS ]]; then
+            SOCKS_GATEWAY=$(python3 -I -c '
+import json, sys
+try:
+    with open(sys.argv[1]) as f:
+        saved = json.load(f)["outbounds"]
+    prior = [o for o in saved if o["tag"] == "psiphon-out"]
+except (ValueError, TypeError, KeyError):
+    sys.exit("Не удалось прочитать прежние выходы Xray. Файл не изменён.")
+if prior:
+    if prior != [{"tag":"psiphon-out", "protocol":"socks", "settings":{"address":sys.argv[2],"port":1080}}]:
+        sys.exit("Прежний psiphon-out отличается от сохранённой привязки. Файл не изменён.")
+    print(sys.argv[2])' "$dir/$LOCAL_OUTBOUNDS" "$SOCKS_GATEWAY")
+        else
+            SOCKS_GATEWAY=''
+        fi
+    fi
     render_local_outbounds > "$stage/$LOCAL_OUTBOUNDS"
     if cmp -s "$stage/$LOCAL_OUTBOUNDS" "$dir/$LOCAL_OUTBOUNDS"; then
         verify_profile "$1"
@@ -3385,7 +3423,12 @@ reconcile_outbounds() {
     local action=$1 state repair=off
     [[ -n $WARP_JSON || -n $SOCKS_GATEWAY ]] || return 0
     if [[ $action == apply ]]; then
-        if [[ -n $SOCKS_GATEWAY && -f $WORK_DIR/psiphon.verified && -f $STATE_DIR/psiphon.managed ]]; then
+        if [[ " ${FAILED[*]} " == *' psiphon '* ]]; then
+            # A saved gateway is not proof of a working tunnel. Do not replace
+            # a live handler or report it as healthy after a failed probe.
+            [[ -n $WARP_JSON ]] || return 0
+            repair=skip
+        elif [[ -n $SOCKS_GATEWAY && -f $WORK_DIR/psiphon.verified && -f $STATE_DIR/psiphon.managed ]]; then
             repair=local
             if ((REPLACE_PSIPHON)); then repair=replace; fi
         fi
@@ -3462,7 +3505,7 @@ function matches({tag, settings}, active) {
         settings.address.every((ip, i) => active.endpoint[i] === ip);
 }
 
-const wanted = outbounds(readFileSync(file, 'utf8'));
+const wanted = outbounds(readFileSync(file, 'utf8')).filter(o => repair !== 'skip' || o.tag !== 'psiphon-out');
 let live = list();
 let changed = false;
 for (const outbound of wanted) {
@@ -4678,18 +4721,23 @@ run_components() {
     section 'Проверка ноды'
     verify_install
     if [[ -n $SOCKS_GATEWAY && $PSIPHON == 0 && $ONLY != warp ]]; then
+        log 'Проверяю сохранённый Psiphon без переустановки.'
         optional_step psiphon verify_psiphon "$SOCKS_GATEWAY"
         PHASE=verification
     fi
     if [[ $MODE == install || ( ${#FAILED[@]} == 0 && ( $ONLY == warp || $ONLY == psiphon ) ) ]]; then
+        PHASE=outbounds
         save_panel
         reconcile_outbounds apply
     else
         verify_profile "$STATE_DIR/xray-profile.json"
     fi
-    if ((EDIT_INSTALL)); then commit_reinstall; fi
+    if ((EDIT_INSTALL)); then PHASE=settings; commit_reinstall; fi
     if ((${#FAILED[@]})); then
         show_summary
+        if [[ " ${FAILED[*]} " == *' psiphon '* ]]; then
+            warn 'После устранения причины повторите только Psiphon: remnainstall --only psiphon (меню 5 → 2).'
+        fi
         die "Не завершены: ${FAILED[*]}. Параметры ноды сохранены. Ядро и перезагрузка пропущены."
     fi
 }
@@ -5578,8 +5626,48 @@ move_node_ips() (
     show_summary
 )
 
+# Fetch the contents and their Git blob ID together. The exact file reviewed
+# below is the one moved into place, even if main changes during the prompt.
+fetch_cli() {
+    local metadata=$WORK_DIR/installer.json
+    curl -qfsS --proto '=https' --connect-timeout 10 --max-time 45 --max-filesize 2097152 \
+        -H 'Accept: application/vnd.github+json' -o "$metadata" \
+        'https://api.github.com/repos/nellex/remna-install/contents/install.sh?ref=main' ||
+        die 'Не удалось загрузить установщик с GitHub. Локальная версия сохранена.'
+    python3 -I - "$metadata" "$LOCAL_CLI" "$1" "$2" <<'PY'
+import base64, hashlib, json, sys
+from pathlib import Path
+
+metadata, current, candidate = map(Path, sys.argv[1:4])
+marker = sys.argv[4].encode() + b'\n'
+try:
+    item = json.loads(metadata.read_bytes())
+    if item['type'] != 'file' or item['path'] != 'install.sh' or item['encoding'] != 'base64':
+        sys.exit('GitHub не вернул содержимое install.sh.')
+    body = base64.b64decode(item['content'].replace('\n', ''), validate=True)
+    # Git uses SHA-1 to identify blobs; HTTPS authenticates the repository host.
+    digest = hashlib.sha1(f'blob {len(body)}\0'.encode(), usedforsecurity=False)
+    digest.update(body)
+    if len(body) != item['size'] or digest.hexdigest() != item['sha']:
+        sys.exit('Размер или Git ID загруженного файла не совпал. Обновление отменено.')
+except (KeyError, TypeError, AttributeError, ValueError):
+    sys.exit('Некорректный ответ GitHub. Локальная версия сохранена.')
+
+if not body.startswith(b'#!/usr/bin/env bash\n') or not body.endswith(b'\n# End of remna-install\n') or b'\0' in body:
+    sys.exit('Неполный или неверный установщик. Обновление отменено.')
+installed = current.read_bytes()
+# bash <(curl ...) consumes the stream preamble before saving the local CLI.
+if installed == body or (installed.startswith(b'#!/usr/bin/env bash\n' + marker) and
+                         installed.split(marker, 1)[1] == body.partition(b'\n' + marker)[2]):
+    print('current')
+else:
+    candidate.write_bytes(body)
+    print(digest.hexdigest()[:12])
+PY
+}
+
 install_cli() (
-    local target marker='# Managed by remna-install: remnainstall'
+    local target revision marker='# Managed by remna-install: remnainstall'
     if [[ -e $LOCAL_CLI || -L $LOCAL_CLI ]]; then
         if [[ -L $LOCAL_CLI || ! -f $LOCAL_CLI ]] || ! grep -Fxq "$marker" "$LOCAL_CLI"; then
             die "$LOCAL_CLI уже занят. Чужую команду не заменяю."
@@ -5589,12 +5677,29 @@ install_cli() (
     (umask 022; mkdir -p /usr/local/bin)
     target=$(mktemp /usr/local/bin/.remnainstall.XXXXXXXX)
     trap 'rm -f -- "$target"' EXIT
-    cat "${BASH_SOURCE[0]}" > "$target"
-    grep -Fxq '# End of remna-install' "$target" || die 'Неполная копия установщика.'
-    bash -n "$target"
+    if [[ $ONLY == update-cli ]]; then
+        [[ -f $LOCAL_CLI ]] || die 'Сначала установите локальную команду через --only cli.'
+        log 'Проверяю install.sh · GitHub nellex/remna-install · main'
+        revision=$(fetch_cli "$target" "$marker")
+        if [[ $revision == current ]]; then ok 'Уже установлена актуальная версия remnainstall.'; return; fi
+    else
+        cat "${BASH_SOURCE[0]}" > "$target"
+    fi
+    if ! grep -Fxq "$marker" "$target" || ! grep -Fxq '# End of remna-install' "$target"; then
+        die 'Неполная копия установщика.'
+    fi
+    bash -n "$target" || die 'Ошибка синтаксиса Bash. Локальная версия сохранена.'
+    if [[ $ONLY == update-cli ]]; then
+        log "Файл в main отличается (Git ID: $revision). Изменится только $LOCAL_CLI."
+        if ! menu_confirm 'Заменить локальный remnainstall версией из main?'; then log 'Обновление отменено.'; return; fi
+    fi
     chmod 755 "$target"
     mv -fT "$target" "$LOCAL_CLI"
-    ok 'Локальное управление: remnainstall · проверка: remnainstall --check'
+    if [[ $ONLY == update-cli ]]; then
+        ok 'remnainstall обновлён. Нода не перезапускалась.'
+    else
+        ok 'Локальное управление: remnainstall · проверка: remnainstall --check'
+    fi
 )
 
 menu_items() {
@@ -5705,7 +5810,7 @@ menu_preview() (
 menu_installer() {
     local action value
     menu_items 'Обновить образ RemnaNode' 'Откатить образ' 'Собрать конфиги из настроек ноды' \
-        'Повторить мастер установки' 'Справка по CLI'
+        'Повторить мастер установки' 'Справка по CLI' 'Обновить сам remnainstall (GitHub · main)'
     prompt action 'Установка (0 — назад)' 0
     case $action in
         0) return ;;
@@ -5730,6 +5835,11 @@ menu_installer() {
                 *) warn 'Выберите 1, 2 или 0 для отмены.' ;;
             esac ;;
         5) menu_run --help ;;
+        6)
+            value=$(stat -c '%d:%i' "$LOCAL_CLI")
+            menu_run --only update-cli
+            # Reload only after atomic replacement, outside the child's lock.
+            if [[ $(stat -c '%d:%i' "$LOCAL_CLI") != "$value" ]]; then exec bash "$LOCAL_CLI"; fi ;;
         *) warn 'Выберите пункт установки из списка.' ;;
     esac
 }
@@ -5890,7 +6000,7 @@ commit_reinstall() {
     if [[ $CLIENT_IP != "$old_ip" ]]; then warn 'Обновите клиентский адрес или DNS. Прежние адреса из ОС не удалялись.'; fi
 }
 
-reinstall_node() (
+reinstall_node() {
     local primary
     old_mgmt=${prior[MGMT_IP]} old_ip=${prior[CLIENT_IP]} old_prefix=${prior[CLIENT_PREFIX]} old_iface=${prior[CLIENT_IFACE]}
     new_ip=$CLIENT_IP new_prefix=$CLIENT_PREFIX
@@ -5926,11 +6036,11 @@ reinstall_node() (
     PHASE=cli
     install_cli
     finish_install
-)
+}
 
 install_node() {
     open_session
-    if [[ $ONLY == cli ]]; then PHASE=cli; install_cli; return; fi
+    if [[ $ONLY == cli || $ONLY == update-cli ]]; then PHASE=$ONLY; install_cli; return; fi
     if [[ $MODE == check ]]; then check_node; return; fi
     if [[ $MODE == check-tcp ]]; then check_tcp; return; fi
     if [[ $ONLY == logs || $ONLY == profile ]]; then upgrade_node; return; fi
@@ -5962,8 +6072,11 @@ install_node() {
     if [[ $ONLY == warp || $ONLY == psiphon ]]; then check_local_mount; fi
     select_components
     if ((EDIT_INSTALL)); then
-        reinstall_node
-        return
+        # Only the transaction knows its current PHASE. Let it report the
+        # error once, then propagate its status without a second parent ERR.
+        set +e
+        (set -e; reinstall_node)
+        exit "$?"
     fi
     if [[ $MODE == install ]]; then
         section 'Подготовка и установка'

@@ -151,7 +151,9 @@ If the manager cannot be configured safely, the script keeps working DNS and war
 
 Run **`remnainstall`** as `root` after installation. The numbered menu uses the local copy at `/usr/local/bin/remnainstall`. Choose the report, diagnostics, shaper, networking, components or installation and updates. With nginx you can also test TCP/TLS and print the base profile. `0` goes back or exits. The idle menu does not hold the installer lock.
 
-On an **existing node**, add the command once. Use the same command later to upgrade the installer itself:
+**Update the installer itself:** choose **6 → 6** or run `remnainstall --only update-cli`. The script compares your copy with `install.sh` on `nellex/remna-install` (`main`) via the GitHub API. If they differ, it checks the file size, Git blob ID and Bash syntax and asks before replacing the command. Press Enter to cancel. A successful update from the menu reopens it with the new version. Node settings, image and container are untouched. **6 → 1** updates the RemnaNode image instead.
+
+If the command or **6 → 6** is missing, run this once:
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/nellex/remna-install/main/install.sh) --only cli
@@ -426,6 +428,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/nellex/remna-install/main/in
 Adding an outbound does not redirect all traffic. The basic profile defaults to `DIRECT` via IP A. Rules for `warp-out` and `psiphon-out` (TCP only) must precede the final `DIRECT` rule. If the local outbound is missing, its rule in the basic profile blocks the request. Never copy `xray-local` into the panel.
 
 WARP registration implies acceptance of [Cloudflare's terms](https://www.cloudflare.com/application/terms/). To use a private wgcf file instead, pass `--warp-profile FILE`.
+
+Reinstallation checks an existing Psiphon even if you did not request a fresh setup. If the wizard reports an incomplete Psiphon step after saving settings, do not reinstall the node again. Look for the failed check above the summary: service, timer (if enabled), SOCKS5 binding or external IPv4. Fix the cause, then run `remnainstall --only psiphon` (menu **5 → 2**) and `remnainstall --check`. An explicit `WATCHDOG=0` setting is preserved.
 
 If Xray is running, the script replaces `blackhole` placeholders without restarting it. Otherwise the outbounds load with the profile. `--check` only inspects them. For an existing node reporting a `psiphon-out` mismatch:
 
