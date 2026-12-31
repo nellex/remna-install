@@ -44,6 +44,8 @@ NODE_VERSION='' PREVIOUS_IMAGE=''
 LIMIT='' QUOTA='' PENALTY='' SHAPER_PORTS='' WHITELIST='' WHITELIST_ENTRY=''
 readonly WHITELIST_FILE=$STATE_DIR/shaper-whitelist
 readonly LOCAL_CLI=/usr/local/bin/remnainstall
+readonly IP_MONITOR_UNIT=/etc/systemd/system/remna-ip-monitor.service
+MONITOR_ACTION=status
 readonly SHAPER_DIR=$STATE_DIR/shaper SHAPER_UNIT=/etc/systemd/system/remna-shaper.service
 readonly COMPOSE_BINARY_URL=https://github.com/docker/compose/releases/download/v2.40.3/docker-compose-linux-x86_64
 readonly COMPOSE_BINARY_SHA256=dba9d98e1ba5bfe11d88c99b9bd32fc4a0624a30fafe68eea34d61a3e42fd372
@@ -224,7 +226,10 @@ SECRET_KEY и ссылка VLESS видны при вводе. Не включа
   --no-warp, --no-psiphon, --no-optimize, --no-zram, --no-xanmod
                          пропустить этап, уже установленные компоненты не удалять
   --only ЭТАП            на установленной ноде: profile, logs, warp, psiphon, optimize, xanmod,
-                         ports, second-ip, replace-ip, routing, dns, shaper, update, rollback, cli, update-cli
+                         ports, second-ip, replace-ip, routing, dns, shaper, update, rollback, cli, update-cli,
+                         ip-monitor [status|watch|on|off] — IPv4 на картах A/B и исходящий src.
+                         status: снимок (код 2 при расхождении); watch: следить до Enter/Ctrl+C;
+                         on/off: включить/отключить фоновый монитор systemd. Не меняет сеть.
                          cli: установить локальную команду из этой копии, не меняя ноду
                          update-cli: проверить install.sh на GitHub и заменить команду с подтверждением
                          shaper: мастер или --limit DL/UL [--quota MiB/SEC --penalty Mbps/SEC];
@@ -334,7 +339,13 @@ parse_args() {
             --render) set_mode render; RENDER_DIR=$2; NON_INTERACTIVE=1 ;;
             --warp-profile) WARP_PROFILE=$2 ;;
             --psiphon-gateway) SOCKS_GATEWAY=$2 ;;
-            --only) set_mode only; ONLY=$2 ;;
+            --only)
+                set_mode only; ONLY=$2
+                if [[ $ONLY == ip-monitor && -n ${3+x} && ${3:-} != --* ]]; then
+                    MONITOR_ACTION=$3
+                    case $MONITOR_ACTION in status|watch|on|off) ;; *) die 'ip-monitor: status, watch, on или off' ;; esac
+                    shift
+                fi ;;
         esac
         shift 2
     done
@@ -392,8 +403,8 @@ parse_args() {
                 warp) WARP=1 ;; psiphon) PSIPHON=1 ;; optimize) OPTIMIZE=1 ;; xanmod) XANMOD=1 ;;
                 routing) ROUTING=1 ;;
                 update-cli) ((NON_INTERACTIVE == 0)) || die '--only update-cli требует подтверждения в терминале' ;;
-                logs|profile|ports|second-ip|replace-ip|dns|shaper|update|rollback|cli) ;;
-                *) die '--only: profile, logs, ports, warp, psiphon, optimize, xanmod, second-ip, replace-ip, routing, dns, shaper, update, rollback, cli или update-cli' ;;
+                logs|profile|ports|second-ip|replace-ip|ip-monitor|dns|shaper|update|rollback|cli) ;;
+                *) die '--only: profile, logs, ports, warp, psiphon, optimize, xanmod, second-ip, replace-ip, ip-monitor, routing, dns, shaper, update, rollback, cli или update-cli' ;;
             esac
         fi
     fi
@@ -1126,15 +1137,23 @@ rollback_routing() {
     ROUTE_BACKUP=''
 }
 
-commit_routing() {
-    [[ -n $ROUTE_BACKUP ]] || return 0
+# End the SSH safety window after the host checks, not after package downloads.
+# Keep pending for explicit rollback until the whole node change is committed.
+finish_routing_checks() {
+    [[ -n $ROUTE_BACKUP && ! -f $ROUTE_BACKUP/network-verified ]] || return 0
     (
         cd "$ROUTE_BACKUP"
         flock -x 8
         [[ -f pending ]] || die 'откат сети уже сработал; проверьте маршруты'
-        mv pending confirmed
+        : > network-verified
     ) 8>"$ROUTE_BACKUP/lock"
     systemctl stop "remna-${ROUTE_BACKUP##*/}.timer" || warn 'таймер уже завершился'
+}
+
+commit_routing() {
+    [[ -n $ROUTE_BACKUP ]] || return 0
+    finish_routing_checks
+    mv "$ROUTE_BACKUP/pending" "$ROUTE_BACKUP/confirmed"
     ok "Маршруты проверены. Резервная копия: $ROUTE_BACKUP"
     ROUTE_BACKUP=''
 }
@@ -1147,6 +1166,8 @@ cd "${0%/*}"
 exec 8>lock
 flock -x 8
 [[ -f pending ]] || exit 0
+# A queued timer job can outlive systemctl stop. Explicit rollback still works.
+if [[ ${1:-} == timer && -f network-verified ]]; then exit 0; fi
 failed=0
 # shellcheck disable=SC1091
 source ./restore
@@ -1154,7 +1175,7 @@ source ./restore
 SH
     : > "$ROUTE_BACKUP/pending"
     systemd-run --quiet --unit="remna-${ROUTE_BACKUP##*/}" --on-active=3min --timer-property=AccuracySec=1s \
-        /bin/bash "$ROUTE_BACKUP/rollback.sh"
+        /bin/bash "$ROUTE_BACKUP/rollback.sh" timer
     systemctl is-active --quiet "remna-${ROUTE_BACKUP##*/}.timer" || die 'не запущен таймер отката сети'
     (cd "$ROUTE_BACKUP"; flock -x 8; [[ -f pending ]]; timeout -k 5 90 bash -eu ./apply) 8>"$ROUTE_BACKUP/lock"
 }
@@ -2092,7 +2113,8 @@ shaper_status() {
     if ! systemctl is-enabled --quiet remna-shaper.service || ! systemctl is-active --quiet remna-shaper.service; then
         die 'Служба remna-shaper не активна или не включена в автозапуск.'
     fi
-    python3 -I "$SHAPER_DIR/control" check
+    # The unchanged-policy fast path calls this function in an if condition.
+    python3 -I "$SHAPER_DIR/control" check || return 1
     log "Порты шейпера: ${SHAPER_PORTS:-auto}"
 }
 
@@ -2389,6 +2411,8 @@ summary_outbound() {
         summary_row "$title" "[!] --only $stage" "$UI_RED"
     elif [[ -z $configured ]]; then
         summary_row "$title" 'не настроен'
+    elif [[ $stage == psiphon ]] && psiphon_unverified; then
+        summary_row "$title" 'сохранён, не проверен'
     else
         case $OUTBOUND_STATE in
             active) summary_row "$title" "[OK] $protocol в Xray" "$UI_MINT" ;;
@@ -3198,7 +3222,8 @@ install_psiphon() {
         [[ -z $(ss -H -ltn 'sport = :1080') ]] || die 'порт 1080 уже занят'
     fi
     [[ ! -L $marker && ! -L $file ]] || die 'Недопустимая символическая ссылка в настройках Psiphon.'
-    if [[ -f $marker && -s $file && -x /usr/local/sbin/vps-psiphon-run && -f /etc/systemd/system/vps-psiphon-watchdog.timer ]]; then
+    if [[ -f $marker && -s $file && -x /usr/local/sbin/vps-psiphon-run ]] &&
+       { ! psiphon_watchdog_enabled || [[ -f /etc/systemd/system/vps-psiphon-watchdog.timer ]]; }; then
         if ! grep -Fxq 'SOCKS_PORT=1080' "$file" || ! grep -Fxq 'PUBLISH_HTTP=0' "$file"; then
             die 'Изменены порты Psiphon. Ожидались SOCKS_PORT=1080 и PUBLISH_HTTP=0. Настройки не заменены.'
         fi
@@ -3293,6 +3318,12 @@ JS
         die 'Не подтверждены входы для сети host. Проверьте listen и порты профиля. Для wildcard за Caddy используйте local:ПОРТ/tcp в bridge.'
 }
 
+preflight_host_transition() {
+    warn 'Docker host: каждый вход профиля станет слушать прямо на VPS. За Caddy нужен listen=127.0.0.1. Не используйте wildcard.'
+    [[ $1 == true ]] || die 'Для перехода в host запустите Xray с профилем в bridge: до переключения нужно проверить listen входов.'
+    check_host_inbounds
+}
+
 verify_publications() {
     if [[ $INBOUND_PORTS == host ]]; then verify_host_api; return; fi
     # Inspect actual bindings, not just the requested Compose configuration.
@@ -3376,15 +3407,19 @@ verify_profile() {
     fi
 }
 
+# An unrelated operation (notably --only warp) must not activate a saved SOCKS
+# endpoint. Preserve an existing disk entry without creating or repairing one.
+psiphon_unverified() {
+    [[ -n $SOCKS_GATEWAY && ( ! -f $WORK_DIR/psiphon.verified || " ${FAILED[*]} " == *' psiphon '* ) ]]
+}
+
 # Stage inside the mounted directory. Xray scans only its top level, so a failed
 # validation never publishes a partial config or replaces the active exits.
 sync_local_outbounds() (
     local dir=$NODE_DIR/xray-local stage
     stage=$(mktemp -d "$dir/.check.XXXXXXXX")
     trap 'rm -rf -- "$stage"' EXIT
-    # A failed probe must not introduce a new SOCKS handler on the next
-    # startup. Keep the existing entry while allowing a verified WARP change.
-    if [[ " ${FAILED[*]} " == *' psiphon '* && -n $SOCKS_GATEWAY ]]; then
+    if psiphon_unverified; then
         if [[ -f $dir/$LOCAL_OUTBOUNDS ]]; then
             SOCKS_GATEWAY=$(python3 -I -c '
 import json, sys
@@ -3423,12 +3458,10 @@ reconcile_outbounds() {
     local action=$1 state repair=off
     [[ -n $WARP_JSON || -n $SOCKS_GATEWAY ]] || return 0
     if [[ $action == apply ]]; then
-        if [[ " ${FAILED[*]} " == *' psiphon '* ]]; then
-            # A saved gateway is not proof of a working tunnel. Do not replace
-            # a live handler or report it as healthy after a failed probe.
+        if psiphon_unverified; then
             [[ -n $WARP_JSON ]] || return 0
             repair=skip
-        elif [[ -n $SOCKS_GATEWAY && -f $WORK_DIR/psiphon.verified && -f $STATE_DIR/psiphon.managed ]]; then
+        elif [[ -n $SOCKS_GATEWAY && -f $STATE_DIR/psiphon.managed ]]; then
             repair=local
             if ((REPLACE_PSIPHON)); then repair=replace; fi
         fi
@@ -3612,6 +3645,14 @@ open_session() {
     export DEBIAN_FRONTEND=noninteractive DOCKER_HOST=unix:///var/run/docker.sock
     [[ ! -L $STATE_DIR && ! -L $NODE_DIR ]] || die 'служебные каталоги не должны быть символическими ссылками'
     [[ ! -L $NODE_DIR/.env && ( ! -e $NODE_DIR/.env || -f $NODE_DIR/.env ) ]] || die 'нужен обычный файл .env'
+    if [[ $ONLY == ip-monitor ]]; then
+        if [[ $MONITOR_ACTION == on ]]; then
+            load_settings "$STATE_DIR/settings.conf"
+            validate_settings
+        fi
+        WORK_DIR=$(mktemp -d)
+        return
+    fi
     if [[ -e $STATE_DIR/settings.conf || -L $STATE_DIR/settings.conf ]]; then
         load_settings "$STATE_DIR/settings.conf"
         load_components
@@ -4053,6 +4094,7 @@ upgrade_node() {
     prepare_compose
     if [[ $ONLY == profile ]]; then
         [[ -s $current ]] || die 'не найден конфиг nginx этой ноды'
+        if [[ -n $SOCKS_GATEWAY ]]; then verify_psiphon "$SOCKS_GATEWAY"; fi
         render_http > "$WORK_DIR/http.conf"
         render_http before-shared > "$WORK_DIR/old-http.conf"
         protect_config "$current" "$WORK_DIR/http.conf" "$WORK_DIR/old-http.conf"
@@ -4733,6 +4775,8 @@ run_components() {
         verify_profile "$STATE_DIR/xray-profile.json"
     fi
     if ((EDIT_INSTALL)); then PHASE=settings; commit_reinstall; fi
+    # Even a partial install must provide the recovery commands printed below.
+    if [[ $MODE == install ]]; then PHASE=cli; install_cli; fi
     if ((${#FAILED[@]})); then
         show_summary
         if [[ " ${FAILED[*]} " == *' psiphon '* ]]; then
@@ -4937,9 +4981,132 @@ system_info() {
     fi
 }
 
+# Only inspect local kernel state. A route lookup sends no packets; neither
+# address order nor a default route proves ownership of a replacement IP.
+ip_snapshot() {
+    python3 -I - "$IFACE" "$MGMT_IP" "$CLIENT_IFACE" "$CLIENT_IP" "$CLIENT_PREFIX" "$NETWORK_MODE" <<'PY'
+import json, subprocess, sys
+
+a, management, b, client, prefix, mode = sys.argv[1:]
+links = json.loads(subprocess.check_output(['ip', '-j', 'address', 'show']))
+interfaces = {link['ifname']: link for link in links}
+addresses = {}
+for link in links:
+    for entry in link.get('addr_info', []):
+        if entry['family'] == 'inet' and entry['scope'] == 'global':
+            addresses.setdefault(entry['local'], []).append((link['ifname'], entry['prefixlen']))
+route = subprocess.run(['ip', '-j', '-4', 'route', 'get', '1.1.1.1'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+path = {} if route.returncode else json.loads(route.stdout)[0]
+issues = []
+for dev in dict.fromkeys((a, b)):
+    link = interfaces.get(dev)
+    if not link:
+        issues.append(f'{dev}: интерфейс отсутствует')
+        continue
+    if 'UP' not in link['flags'] or link.get('operstate') in ('DOWN', 'LOWERLAYERDOWN', 'NOTPRESENT'):
+        issues.append(f'{dev}: нет связи')
+    ips = sorted(f'{ip}/{bits}' for ip, locations in addresses.items() for nic, bits in locations if nic == dev)
+    print(f'{dev} · IPv4: {", ".join(ips) or "нет"}')
+
+roles = [('A', management, a, None), ('B', client, b, int(prefix))] if mode == 'dual' else [('A/B', management, a, int(prefix))]
+for role, ip, dev, bits in roles:
+    expected = f'{ip}/{bits}' if bits else ip
+    found = addresses.get(ip, [])
+    if len(found) != 1 or found[0][0] != dev or (bits and found[0][1] != bits):
+        actual = ', '.join(f'{nic} /{size}' for nic, size in found) or 'нет в ОС'
+        issues.append(f'{role}: ожидался {expected} на {dev}, сейчас: {actual}')
+    else:
+        print(f'{role}: {expected} на {dev}')
+source, device = path.get('prefsrc'), path.get('dev')
+if source == management and device == a:
+    print(f'src: {source} на {device}')
+else:
+    issues.append(f'src: {source or "нет маршрута"} на {device or "—"}, ожидается A {management} на {a}')
+for problem in issues:
+    print(f'[!] {problem}')
+if issues:
+    print('Сверьте адреса у хостера. Замена A: 4 → 6, B: 4 → 3, оба: 6 → 4 → 2. Сеть не изменена.')
+    sys.exit(2)
+PY
+}
+
+# Read settings afresh in each snapshot. Never hold the installer lock while
+# watching: the operator must be able to repair a mismatch in another session.
+monitor_snapshot() (
+    load_settings "$STATE_DIR/settings.conf"
+    validate_settings
+    ip_snapshot
+)
+
+watch_ips() {
+    local previous='' current rc
+    if [[ -t 0 ]]; then log 'Проверяю локальные IPv4 каждые 15 секунд. Enter — назад.'; fi
+    while :; do
+        rc=0
+        current=$(monitor_snapshot 2>&1) || rc=$?
+        if [[ $current != "$previous" ]]; then
+            printf '\n[%s]\n%s\n' "$(date '+%F %T %Z')" "$current"
+            if ((rc == 0)); then ok 'Адреса и src соответствуют настройкам.'; fi
+            previous=$current
+        fi
+        if [[ -t 0 ]]; then
+            if IFS= read -r -t 15 || (($? == 1)); then return 0; fi
+        else
+            sleep 15
+        fi
+    done
+}
+
+manage_ip_monitor() {
+    local service=remna-ip-monitor.service candidate=$WORK_DIR/remna-ip-monitor.service
+    cat > "$candidate" <<EOF
+# Managed by remna-install
+[Unit]
+Description=RemnaNode local IPv4 address monitor
+After=network-online.target remna-address.service
+Wants=network-online.target
+[Service]
+ExecStart=$LOCAL_CLI --only ip-monitor watch
+Restart=on-failure
+RestartSec=15
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+[Install]
+WantedBy=multi-user.target
+EOF
+    [[ -z $(systemctl show -p DropInPaths --value "$service") ]] || die "Проверьте переопределения $service."
+    if [[ -e $IP_MONITOR_UNIT || -L $IP_MONITOR_UNIT ]]; then
+        if [[ ! -f $IP_MONITOR_UNIT || -L $IP_MONITOR_UNIT ]] || ! cmp -s "$candidate" "$IP_MONITOR_UNIT"; then
+            die "Чужая или изменённая служба: $IP_MONITOR_UNIT"
+        fi
+    elif systemctl cat "$service" >/dev/null 2>&1; then
+        die "Уже существует другая служба $service."
+    fi
+    if [[ $MONITOR_ACTION == off ]]; then
+        if [[ -f $IP_MONITOR_UNIT ]]; then
+            systemctl disable --now "$service"
+            rm -- "$IP_MONITOR_UNIT"
+            systemctl daemon-reload
+        fi
+        ok 'Фоновый монитор IPv4 выключен.'
+        return
+    fi
+    if [[ ! -x $LOCAL_CLI || -L $LOCAL_CLI ]] || ! grep -Fxq '# Managed by remna-install: remnainstall' "$LOCAL_CLI" ||
+       ! grep -Fq 'ip-monitor [status|watch|on|off]' "$LOCAL_CLI"; then
+        die 'Обновите remnainstall: bash install.sh --only cli.'
+    fi
+    install -m 644 "$candidate" "$IP_MONITOR_UNIT"
+    systemctl daemon-reload
+    systemctl enable --now "$service"
+    systemctl is-active --quiet "$service" || die "Проверьте journalctl -u $service"
+    ok "Монитор IPv4 включён. Изменения: journalctl -u $service -f"
+}
+
 check_node() {
     PHASE=diagnostics
     local state xray_up=1
+    ip_snapshot || die 'Проверьте адреса и исходящий маршрут VPS перед диагностикой ноды.'
     verify_node_image
     system_dns check
     if [[ $INBOUND_PORTS == none || $INBOUND_PORTS == host ]]; then
@@ -5043,9 +5210,15 @@ publish_ports() {
         fi
         sync_local_outbounds "$STATE_DIR/xray-profile.json"
     fi
+    if [[ $live != true ]]; then
+        live=$(docker exec remnanode /command/s6-svstat -o up /run/service/xray)
+        [[ $live == true || $live == false ]] || die 'Не удалось определить состояние Xray.'
+    fi
     if [[ $live == true ]]; then
         check_xray_process
-        if [[ $ONLY == ports && ${#LOCAL_INBOUNDS[@]} != 0 ]]; then check_inbound_listeners; fi
+        check_inbound_listeners
+    elif ((${#INBOUNDS[@]} + ${#LOCAL_INBOUNDS[@]})); then
+        warn 'Xray ещё не запущен. Слушатели не проверены: после назначения профиля выполните remnainstall --check.'
     fi
     reconcile_outbounds apply
 }
@@ -5098,8 +5271,7 @@ change_ports() (
     if [[ $old != "$NEW_INBOUND_PORTS" && ( $old == host || $NEW_INBOUND_PORTS == host ) ]]; then
         switching=1
         if [[ $NEW_INBOUND_PORTS == host ]]; then
-            warn 'Docker host: каждый вход профиля станет слушать прямо на VPS. За Caddy нужен listen=127.0.0.1. Не используйте wildcard.'
-            if [[ $live == true ]]; then check_host_inbounds; fi
+            preflight_host_transition "$live"
         else
             warn 'Возврат к bridge: для публикаций нужен listen=0.0.0.0 внутри контейнера. Не меняйте на wildcard до выхода из host.'
         fi
@@ -5267,8 +5439,10 @@ plan_management_ip() {
     warn 'Разрешите порт API на новом A только для панели. Укажите новый Address ноды в панели, иначе Xray может ждать профиль.'
 }
 
-check_replacement_ip() {
-    python3 -I - "$1/$2" "$CLIENT_IFACE" "$MGMT_IP" "$IFACE" <<'PY'
+check_client_ip() {
+    [[ $NETWORK_MODE == dual ]] || return 0
+    [[ $CLIENT_IP != "$CLIENT_GATEWAY" && $CLIENT_IP != "$SOCKS_GATEWAY" ]] || die 'IP B не должен совпадать со шлюзом.'
+    python3 -I - "$CLIENT_IP/$CLIENT_PREFIX" "$CLIENT_IFACE" "$MGMT_IP" "$IFACE" <<'PY'
 import ipaddress, json, subprocess, sys
 
 candidate, dev, management, primary = sys.argv[1:]
@@ -5280,7 +5454,7 @@ links = json.loads(subprocess.check_output(['ip', '-j', '-4', 'addr', 'show']))
 if not any(link['ifname'] == dev for link in json.loads(subprocess.check_output(['ip','-j','link','show']))):
     sys.exit('Сохранённая сетевая карта IP B отсутствует.')
 for route in json.loads(subprocess.check_output(['ip','-j','-4','route','show','table','all'])):
-    if route.get('gateway') == str(address.ip):
+    if any(hop.get('gateway') == str(address.ip) for hop in [route, *route.get('nexthops', [])]):
         sys.exit('Нельзя назначить адрес действующего шлюза как IP B.')
 for link in links:
     for item in link['addr_info']:
@@ -5391,7 +5565,6 @@ plan_client_ip() {
     valid_node_ip "$new_ip" || die 'некорректный новый IP B'
     [[ $new_ip != "$MGMT_IP" && $new_ip != "$NEW_MGMT_IP" ]] || die 'IP B должен отличаться от IP A'
     [[ $new_ip != "$old_ip" ]] || die 'Этот IP B уже сохранён. Для диагностики используйте --check.'
-    [[ $new_ip != "$SOCKS_GATEWAY" ]] || die 'IP B не должен совпадать со шлюзом Psiphon.'
     info=$(address_info "$new_ip")
     [[ $info != *$'\n'* ]] || die 'Новый IP найден на нескольких интерфейсах.'
     read -r existing_iface existing_prefix <<< "$info"
@@ -5412,7 +5585,6 @@ plan_client_ip() {
     fi
     [[ $new_prefix =~ ^([1-9]|[12][0-9]|3[0-2])$ ]] || die 'префикс IP B: 1–32'
     if ((replacing)); then
-        MGMT_IP=${NEW_MGMT_IP:-$MGMT_IP} check_replacement_ip "$new_ip" "$new_prefix"
         log "IP B: $old_ip/$old_prefix → $new_ip/$new_prefix ($old_iface). API и выход: ${NEW_MGMT_IP:-$MGMT_IP}."
         if [[ -z $existing_iface ]]; then warn 'Используйте только адрес, выделенный и направленный провайдером на эту VPS.'; fi
     fi
@@ -5534,6 +5706,7 @@ move_node_ips() (
     CLIENT_IP=$new_ip
     CLIENT_PREFIX=$new_prefix
     validate_settings
+    if [[ -n $SECOND_IP ]]; then check_client_ip; fi
     render_all "$WORK_DIR"
     if ((replacing)) && [[ -n $SECOND_IP ]]; then
         CLIENT_IP=$old_ip CLIENT_PREFIX=$old_prefix check_address_owner
@@ -5567,6 +5740,7 @@ move_node_ips() (
     elif [[ $CLIENT_IFACE != "$IFACE" ]]; then
         routing_plan check
     fi
+    finish_routing_checks
     PHASE=$ONLY
     if [[ -z $SECOND_IP ]]; then
         if [[ $NETWORK_MODE == dual ]]; then
@@ -5711,8 +5885,12 @@ menu_items() {
 }
 
 menu_run() {
-    # A failed action must not exit the menu or disable errexit in the installer.
-    if ! bash "$LOCAL_CLI" "$@"; then warn 'Действие не завершено. Проверьте сообщение выше.'; fi
+    # A reported mismatch is a valid result of the monitor, not an aborted action.
+    local rc=0
+    bash "$LOCAL_CLI" "$@" || rc=$?
+    if ((rc != 0)) && [[ $rc != 2 || $* != '--only ip-monitor status' ]]; then
+        warn 'Действие не завершено. Проверьте сообщение выше.'
+    fi
 }
 
 menu_confirm() {
@@ -5726,7 +5904,7 @@ menu_network() {
     local -a args
     menu_items 'Публикации Docker / host (без nginx)' 'Перейти с одного IPv4 на два' \
         'Заменить входящий IP B (dual)' 'Маршрутизация двух карт' 'Системный DNS' \
-        'Заменить основной IP A (API и выход DIRECT)'
+        'Заменить основной IP A (API и выход DIRECT)' 'Монитор IPv4 · адреса A/B и исходящий src'
     prompt action 'Сеть (0 — назад)' 0
     case $action in
         0) return ;;
@@ -5760,6 +5938,17 @@ menu_network() {
             prompt value 'Новый IP A (0 — отмена)' 0
             [[ $value != 0 ]] || return 0
             menu_run --only replace-ip --mgmt-ip "$value" ;;
+        7)
+            menu_run --only ip-monitor status
+            menu_items 'Следить в терминале' 'Включить фоновый монитор при загрузке' 'Отключить фоновый монитор'
+            prompt value 'Монитор IPv4 (0 — назад)' 0
+            case $value in
+                0) return ;;
+                1) menu_run --only ip-monitor watch ;;
+                2) menu_run --only ip-monitor on ;;
+                3) menu_run --only ip-monitor off ;;
+                *) warn 'Выберите 1, 2, 3 или 0.' ;;
+            esac ;;
         *) warn 'Выберите пункт сети из списка.' ;;
     esac
 }
@@ -5850,6 +6039,8 @@ menu_header() (
     validate_settings
     if ((WS)); then layout='nginx · 443/tcp'; else layout="Xray · $INBOUND_PORTS"; fi
     printf '\n  %s%s%s  /  %s  /  %s\n\n' "$UI_BOLD" "$NAME" "$UI_RESET" "$NETWORK_MODE" "$layout"
+    local snapshot
+    if ! snapshot=$(ip_snapshot); then printf '%s\n\n' "$snapshot"; fi
     menu_items 'Сводка ноды' 'Проверить ноду' 'Шейпер · лимиты, белый список, внешние порты' \
         'Сеть · публикации Docker, IP, маршруты, DNS' 'Компоненты · WARP, Psiphon, система, логи' \
         'Установка · обновление, откат, конфиги, справка'
@@ -5950,6 +6141,9 @@ stage_reinstall() {
     if [[ -n $SOCKS_GATEWAY && $INBOUND_PORTS != "${prior[INBOUND_PORTS]:-}" && ( $INBOUND_PORTS == host || ${prior[INBOUND_PORTS]:-} == host ) ]]; then
         die 'Для переноса Psiphon между host и bridge сначала смените режим через Сеть → Публикации.'
     fi
+    if [[ $INBOUND_PORTS == host && ${prior[INBOUND_PORTS]:-} != host ]]; then
+        preflight_host_transition "$(docker exec remnanode /command/s6-svstat -o up /run/service/xray)"
+    fi
     if [[ -e $SHAPER_DIR || -e $SHAPER_UNIT ]]; then
         check_shaper_owner
         CLIENT_IP=$old_ip CLIENT_IFACE=$old_iface load_shaper_limit
@@ -5975,7 +6169,10 @@ apply_reinstall_network() {
         if ((replacing)); then configure_routing "$old_ip/$old_prefix"; else configure_routing; fi
     fi
     [[ $(primary_ipv4) == "$MGMT_IP" ]] || die 'Проверьте исходящий адрес после настройки входа.'
-    if ((replacing)); then
+    finish_routing_checks
+    # ExecStop removes live Docker reply rules. A name or port edit only
+    # needs daemon-reload, not a stop/start of the unchanged address.
+    if ((replacing)) && [[ $NETWORK_MODE == single || $CLIENT_IP != "$old_ip" || $CLIENT_PREFIX != "$old_prefix" || $CLIENT_IFACE != "$old_iface" ]]; then
         service_started=1
         systemctl stop remna-address.service
         if [[ $NETWORK_MODE == single ]]; then
@@ -5986,7 +6183,10 @@ apply_reinstall_network() {
             systemctl daemon-reload
         fi
     fi
-    if [[ $NETWORK_MODE == dual ]]; then unit_installed=1 service_started=1; fi
+    if [[ $NETWORK_MODE == dual ]]; then
+        unit_installed=1
+        if ((!was_active)); then service_started=1; fi
+    fi
 }
 
 commit_reinstall() {
@@ -6008,7 +6208,7 @@ reinstall_node() {
     [[ $IFACE == "${prior[IFACE]}" ]] || die 'Для смены сетевой карты сначала настройте сеть VPS отдельно.'
     if [[ ${prior[NETWORK_MODE]} == dual && $old_iface != "$CLIENT_IFACE" ]]; then die 'Смена карты B требует отдельной настройки сети.'; fi
     if [[ ${prior[NETWORK_MODE]} == dual && $MGMT_IP == "$old_ip" ]]; then die 'Не используйте прежний клиентский B для управления. Нужен отдельный IP A.'; fi
-    if [[ $NETWORK_MODE == dual && $CLIENT_IP != "$old_ip" ]]; then check_replacement_ip "$CLIENT_IP" "$CLIENT_PREFIX"; fi
+    check_client_ip
     if [[ $NETWORK_MODE == dual && $CLIENT_IFACE != "$IFACE" && -z $(address_info "$CLIENT_IP") ]]; then
         die 'На второй карте закрепите клиентский адрес в ОС перед повторной установкой.'
     fi
@@ -6033,12 +6233,28 @@ reinstall_node() {
     fi
     summary_committed=1
     run_components
-    PHASE=cli
-    install_cli
     finish_install
 }
 
 install_node() {
+    if [[ $ONLY == ip-monitor ]]; then
+        [[ $EUID == 0 ]] || die 'запустите remnainstall от root'
+        if [[ $MONITOR_ACTION == on || $MONITOR_ACTION == off ]]; then
+            PHASE=$ONLY
+            open_session
+            manage_ip_monitor
+            return
+        fi
+        [[ -s $STATE_DIR/settings.conf ]] || die 'Нет сохранённых настроек ноды.'
+        if [[ $MONITOR_ACTION == watch ]]; then watch_ips; return; fi
+        if systemctl is-active --quiet remna-ip-monitor.service; then
+            log 'Фоновый монитор активен. Журнал: journalctl -u remna-ip-monitor.service'
+        else
+            log 'Фоновый монитор не запущен.'
+        fi
+        monitor_snapshot || exit "$?"
+        return
+    fi
     open_session
     if [[ $ONLY == cli || $ONLY == update-cli ]]; then PHASE=$ONLY; install_cli; return; fi
     if [[ $MODE == check ]]; then check_node; return; fi
@@ -6099,6 +6315,7 @@ UNIT
             protect_config /etc/systemd/system/docker.service.d/remna-address.conf "$WORK_DIR/address-dependency.conf" "$WORK_DIR/address-dependency-old.conf"
         fi
         if ! command -v python3 >/dev/null || ! command -v dig >/dev/null; then ensure_packages bind9-dnsutils python3; fi
+        check_client_ip
         if [[ $CLIENT_IFACE != "$IFACE" && ( ! -x /usr/bin/curl || ! -s /etc/ssl/certs/ca-certificates.crt ) ]]; then
             ensure_packages curl ca-certificates
         fi
@@ -6118,7 +6335,6 @@ UNIT
     install_dependencies
     if [[ $MODE == install ]]; then install_core; fi
     run_components
-    if [[ $MODE == install ]]; then PHASE=cli; install_cli; fi
     finish_install
 }
 

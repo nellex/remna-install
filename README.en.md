@@ -162,6 +162,22 @@ remnainstall
 
 `--only cli` copies the version you ran, without restarting the container or updating its image. No automatic updates. If you already downloaded the script, use `bash install.sh --only cli`. All previous options work directly, e.g. `remnainstall --check`, `remnainstall --only update` (node image), `remnainstall --only shaper`. Use `remnainstall --install` to run the installation wizard again. `bash install.sh` without options still starts that wizard.
 
+### IPv4 monitor — Network → 7
+
+Open **4 → 7** or run `remnainstall --only ip-monitor` to see global-scope IPv4 addresses and prefixes on the node's interfaces, the saved A/B roles and the `src` Linux selects for `1.1.1.1`. In `single` both roles share an address. This local lookup sends no packets. The main menu and `--check` also flag mismatches.
+
+```bash
+remnainstall --only ip-monitor status   # 0 for a match, 2 for a mismatch
+remnainstall --only ip-monitor watch    # follow until Enter or Ctrl+C
+remnainstall --only ip-monitor on       # start now and at boot
+journalctl -u remna-ip-monitor.service -f
+remnainstall --only ip-monitor off      # stop and remove autostart
+```
+
+Background monitoring is opt-in. Every 15 seconds the monitor rereads settings and addresses. It reports the initial snapshot and changes, including recovery. An extra address alone is not treated as a replacement. Watching does not hold the installer lock or modify IPs, DNS, routes, bindings or panel settings. Provider-side changes that leave local addresses and `src` unchanged are not observable here.
+
+Confirm the roles with your provider, especially for two `/32`s on one NIC. If A changed, use the new A for SSH or the provider console. Replace A via **4 → 6**, B via **4 → 3**, or both via **6 → 4 → 2**. Update the panel Address and client DNS as needed, then run `remnainstall --check`.
+
 ### Diagnostics
 
 After applying your profile, run diagnostics on the same VPS:
@@ -305,6 +321,8 @@ bash <(curl -fsSL https://raw.githubusercontent.com/nellex/remna-install/main/in
 
 For direct public access after switching to host, use the client IPv4 or `"listen": "env:REMNA_CLIENT_IP"` (B in `dual`). This IP is not available inside bridge containers. Use the variable instead of a fixed address when migrating to a second IP. Avoid the API port, `1080` with Psiphon, and other services' ports. Use `ss -lntup` and `--check`, not `docker port`. Specify `--shaper-ports` explicitly and update the list when inbounds change. To return to bridge, first switch to `none` with loopback inbounds, then restore the bridge `listen` setting and publish the required ports.
 
+Switching from bridge to `host` via networking or the reinstall wizard requires a running Xray with a profile that can be checked. When changing publications with Xray running, the installer checks both public and local listeners. Apply a matching profile first.
+
 **Public Docker bridge ports:** supply the entire list, including any `local:` entries you want to keep:
 
 ```bash
@@ -397,7 +415,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/nellex/remna-install/main/in
 - Automatic configuration supports static IPv4 with **Netplan and networkd** (one YAML file) or **ifupdown** (`auto` and `inet static`). Configure DHCP or custom policies in the OS beforehand. The installer stops on conflicting tables `1050`/`1058`, priorities `1058`/`1060` or ambiguous layouts.
 - In `--no-ws` mode, Docker replies via B require a separate table, priority `1059` and mark `0x524d4e41` in `mangle`. Filter rules do not change.
 - The installer saves the original file to `/opt/remna-install/routing-*/original`. For `50-cloud-init` and `50-cloud-init.yaml` it disables cloud-init network rewrites. It arms a three-minute rollback timer before applying changes.
-- The installer checks route selection for both NICs and the host's public IP. Failed migrations roll back the current changes, including nginx configuration and the added address. Fresh installs commit the network separately before installing the node.
+- The installer checks route selection for both NICs and the host's public IP. Once network checks pass, it disarms the emergency timer so optional downloads can take longer than three minutes. Failed migrations before commit still roll back this attempt's routes, nginx configuration and added address. Fresh installs commit the network separately before installing the node.
 
 </details>
 
@@ -430,6 +448,8 @@ Adding an outbound does not redirect all traffic. The basic profile defaults to 
 WARP registration implies acceptance of [Cloudflare's terms](https://www.cloudflare.com/application/terms/). To use a private wgcf file instead, pass `--warp-profile FILE`.
 
 Reinstallation checks an existing Psiphon even if you did not request a fresh setup. If the wizard reports an incomplete Psiphon step after saving settings, do not reinstall the node again. Look for the failed check above the summary: service, timer (if enabled), SOCKS5 binding or external IPv4. Fix the cause, then run `remnainstall --only psiphon` (menu **5 → 2**) and `remnainstall --check`. An explicit `WATCHDOG=0` setting is preserved.
+
+Once the node has passed verification and its settings have been saved, `remnainstall` is installed even if an optional component failed. `WATCHDOG=0` does not require a timer file. `--only warp` does not activate a saved Psiphon outbound without a SOCKS check.
 
 If Xray is running, the script replaces `blackhole` placeholders without restarting it. Otherwise the outbounds load with the profile. `--check` only inspects them. For an existing node reporting a `psiphon-out` mismatch:
 
