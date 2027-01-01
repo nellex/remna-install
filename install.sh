@@ -226,7 +226,7 @@ SECRET_KEY и ссылка VLESS видны при вводе. Не включа
   --no-warp, --no-psiphon, --no-optimize, --no-zram, --no-xanmod
                          пропустить этап, уже установленные компоненты не удалять
   --only ЭТАП            на установленной ноде: profile, logs, warp, psiphon, optimize, xanmod,
-                         ports, second-ip, replace-ip, routing, dns, shaper, update, rollback, cli, update-cli,
+                         ports, second-ip, replace-ip, sync-ip, routing, dns, shaper, update, rollback, cli, update-cli,
                          ip-monitor [status|watch|on|off] — IPv4 на картах A/B и исходящий src.
                          status: снимок (код 2 при расхождении); watch: следить до Enter/Ctrl+C;
                          on/off: включить/отключить фоновый монитор systemd. Не меняет сеть.
@@ -249,11 +249,14 @@ SECRET_KEY и ссылка VLESS видны при вводе. Не включа
                          нужны --client-ip IP и (если IP ещё не настроен) --client-prefix N;
                          с nginx сначала направьте оба домена на IP B; с --no-ws
                          перенос опубликованных портов пересоздаёт контейнер
+                         sync-ip: если нода уже перенесена, сверить A/B и обновить только
+                         настройки и сводку с резервной копией. Нужен ответ в терминале.
                          replace-ip: --mgmt-ip IP для смены A (API и DIRECT) и/или
                          --client-ip IP [--client-prefix N] для смены B в dual.
                          Новый A должен быть назначен в ОС. Для смены src: --override-source. SSH
                          к новому A или через консоль. В single вместе с A меняется вход.
-                         При смене A нода пересоздаётся: обновите Address в панели вручную.
+                         При смене A нода пересоздаётся. Если уже перенесена, будет предложен
+                         sync-ip без перезапуска. Address в панели обновите вручную.
                          Смена только B прерывает соединения в host и при публичных портах Docker.
                          Старые адреса не удаляются. После смены входа обновите DNS.
                          (--only warp принимает те же условия, что --warp)
@@ -402,9 +405,9 @@ parse_args() {
             case $ONLY in
                 warp) WARP=1 ;; psiphon) PSIPHON=1 ;; optimize) OPTIMIZE=1 ;; xanmod) XANMOD=1 ;;
                 routing) ROUTING=1 ;;
-                update-cli) ((NON_INTERACTIVE == 0)) || die '--only update-cli требует подтверждения в терминале' ;;
+                update-cli|sync-ip) ((NON_INTERACTIVE == 0)) || die "--only $ONLY требует подтверждения в терминале" ;;
                 logs|profile|ports|second-ip|replace-ip|ip-monitor|dns|shaper|update|rollback|cli) ;;
-                *) die '--only: profile, logs, ports, warp, psiphon, optimize, xanmod, second-ip, replace-ip, ip-monitor, routing, dns, shaper, update, rollback, cli или update-cli' ;;
+                *) die '--only: profile, logs, ports, warp, psiphon, optimize, xanmod, second-ip, replace-ip, sync-ip, ip-monitor, routing, dns, shaper, update, rollback, cli или update-cli' ;;
             esac
         fi
     fi
@@ -2544,6 +2547,16 @@ stage_nginx_hosts() {
     fi
 }
 
+render_address_dependencies() {
+    local target=$1
+    if [[ $WS == 0 && $CLIENT_IFACE != "$IFACE" ]]; then render_reply_policy > "$target/reply-policy"; fi
+    cat > "$target/address-dependency.conf" <<'UNIT'
+[Unit]
+Wants=remna-address.service
+After=remna-address.service
+UNIT
+}
+
 render_all() {
     local target=$1
     if [[ $MODE == render ]]; then
@@ -2564,12 +2577,7 @@ render_all() {
     fi
     if [[ $NETWORK_MODE == dual ]]; then
         render_address_unit > "$target/remna-address.service"
-        if [[ $WS == 0 && $CLIENT_IFACE != "$IFACE" ]]; then render_reply_policy > "$target/reply-policy"; fi
-        cat > "$target/address-dependency.conf" <<'UNIT'
-[Unit]
-Wants=remna-address.service
-After=remna-address.service
-UNIT
+        render_address_dependencies "$target"
     fi
     ((WS)) || return 0
     render_main_nginx http > "$target/nginx-http.conf"
@@ -5026,6 +5034,7 @@ for problem in issues:
     print(f'[!] {problem}')
 if issues:
     print('Сверьте адреса у хостера. Замена A: 4 → 6, B: 4 → 3, оба: 6 → 4 → 2. Сеть не изменена.')
+    print('Если нода уже работает на новых IP: 4 → 8 или remnainstall --only sync-ip.')
     sys.exit(2)
 PY
 }
@@ -5590,6 +5599,142 @@ plan_client_ip() {
     fi
 }
 
+# B is an address in a managed unit, not the first non-A address on a NIC.
+# Match the entire file; never source it or execute a command extracted from it.
+sync_client_address() {
+    local cidr
+    if [[ $NETWORK_MODE == single ]]; then
+        CLIENT_IP=$MGMT_IP
+        cidr=$(address_info "$CLIENT_IP")
+        [[ $cidr == "$IFACE "* && $cidr != *$'\n'* ]] || die "Нужна единственная привязка IP A на $IFACE."
+        CLIENT_PREFIX=${cidr#* }
+        return
+    fi
+    [[ -f $address_unit && ! -L $address_unit ]] || die 'Не найден управляемый remna-address.service.'
+    while read -r cidr; do
+        CLIENT_IP=${cidr%/*} CLIENT_PREFIX=${cidr#*/}
+        [[ $CLIENT_IP != "$MGMT_IP" ]] || continue
+        if cmp -s "$address_unit" <(render_address_unit); then return 0; fi
+    done < <(ip -o -4 addr show dev "$CLIENT_IFACE" scope global | awk '{print $4}')
+    CLIENT_IP=$old_ip CLIENT_PREFIX=$old_prefix
+    if cmp -s "$address_unit" <(render_address_unit); then
+        die "remna-address.service всё ещё ожидает прежний B $old_ip/$old_prefix на $CLIENT_IFACE."
+    fi
+    die "remna-address.service изменена или не соответствует ни одному IPv4 на $CLIENT_IFACE."
+}
+
+# Only accept a fully converged installation. An old template is useful for
+# diagnosis, never permission to deploy a new one during sync.
+check_ip_file() {
+    local file=$1
+    shift
+    [[ -f $file && ! -L $file ]] || die "Нужен обычный файл: $file"
+    "$@" > "$WORK_DIR/ip.expected"
+    if cmp -s "$file" "$WORK_DIR/ip.expected"; then return; fi
+    MGMT_IP=$old_mgmt CLIENT_IP=$old_ip CLIENT_PREFIX=$old_prefix "$@" > "$WORK_DIR/ip.previous"
+    if cmp -s "$file" "$WORK_DIR/ip.previous"; then
+        die "$file всё ещё настроен на прежний IP. Перенос не завершён."
+    fi
+    die "$file не совпадает ни с прежним, ни с новым шаблоном. Проверьте ручные изменения."
+}
+
+check_sync_files() {
+    local -a owned=("$address_unit" "$docker_dropin")
+    check_ip_file "$NODE_DIR/compose.yaml" render_compose
+    check_compose_owner
+    if ((WS)); then
+        owned+=("$nginx_dropin")
+        check_ip_file "$http_conf" render_http
+        check_ip_file "$stream_conf" render_stream
+        check_ip_file /etc/nginx/nginx.conf render_main_nginx tls
+    elif [[ $INBOUND_PORTS == host ]]; then
+        check_ip_file "$NODE_DIR/xray-local/bind-api.cjs" render_api_bind
+    fi
+    if [[ $NETWORK_MODE == dual ]]; then
+        render_address_dependencies "$WORK_DIR"
+        check_address_owner
+        [[ $(systemctl show -p NeedDaemonReload --value remna-address.service) == no ]] ||
+            die 'Загруженная remna-address.service отличается от файла на диске.'
+    fi
+    if [[ -e $SHAPER_DIR || -L $SHAPER_DIR || -e $SHAPER_UNIT || -L $SHAPER_UNIT ]]; then
+        check_shaper_owner
+        load_shaper_limit
+        render_shaper "$WORK_DIR/sync-shaper"
+        diff --no-dereference -qr --exclude='*.o' "$WORK_DIR/sync-shaper" "$SHAPER_DIR" >/dev/null ||
+            die 'Файлы шейпера не соответствуют адресу или сохранённой политике.'
+        shaper_status
+    fi
+}
+
+verify_synced_node() {
+    verify_node_image
+    if [[ $INBOUND_PORTS == host ]]; then
+        docker exec remnanode sh -ec 'test "$REMNA_API_IP" = "$1" && test "$REMNA_CLIENT_IP" = "$2"' _ "$MGMT_IP" "$CLIENT_IP" ||
+            die 'В контейнере host сохранены другие IP A/B.'
+    else
+        capture_node_bridge
+        [[ $(docker inspect -f '{{range $name, $net := .NetworkSettings.Networks}}{{$name}}{{end}}' remnanode) == "${NAME}_exit" ]] ||
+            die 'Контейнер подключён не к выделенной сети ноды.'
+    fi
+    if ((WS)); then
+        ss -H -ltnp | awk -v ip="$CLIENT_IP" '/"nginx"/ {seen[$4]=1} END {exit !(seen[ip ":80"] && seen[ip ":443"])}' ||
+            die "nginx ещё не слушает $CLIENT_IP на портах 80 и 443."
+    fi
+    verify_host_egress
+    verify_install
+}
+
+sync_node_ips() (
+    local backup ssh_ip
+    section 'Синхронизация сохранённых IP без перезапуска'
+    begin_network_change
+    old_mgmt=$MGMT_IP old_ip=$CLIENT_IP old_prefix=$CLIENT_PREFIX
+    settings_backup=$WORK_DIR/settings.conf summary_backup=$WORK_DIR/panel-summary.md
+    [[ ! -L $STATE_DIR/panel-summary.md && -f $STATE_DIR/panel-summary.md ]] || die 'Нужен обычный файл сводки.'
+    stage_publications
+    render_summary > "$WORK_DIR/report.old"
+    MGMT_IP=$(primary_ipv4)
+    valid_node_ip "$MGMT_IP" || die "Не найден исходящий IPv4 на $IFACE. Проверьте маршрут."
+    [[ -z $NEW_MGMT_IP || $MGMT_IP == "$NEW_MGMT_IP" ]] || die 'Указанный IP A не совпадает с исходящим адресом VPS.'
+    read -r _ _ ssh_ip _ <<< "${SSH_CONNECTION:-}"
+    [[ -z $ssh_ip || $ssh_ip == "$MGMT_IP" ]] || die "Подключитесь по SSH к IP A ($MGMT_IP) или через консоль провайдера."
+    sync_client_address
+    validate_settings
+    check_client_ip
+    ip_snapshot || die 'Синхронизация отменена: проверьте адреса и маршруты.'
+    if [[ $MGMT_IP == "$old_mgmt" && $CLIENT_IP == "$old_ip" && $CLIENT_PREFIX == "$old_prefix" ]]; then
+        check_sync_files
+        verify_synced_node
+        ok 'Адреса уже совпадают с настройками. Файлы не изменены.'
+        return
+    fi
+    # A previous installer used a shorter list of maintenance actions.
+    sed 's/second-ip|replace-ip|routing/second-ip|routing/' "$WORK_DIR/report.old" > "$WORK_DIR/report.legacy"
+    if ! cmp -s "$summary_backup" "$WORK_DIR/report.old" && ! cmp -s "$summary_backup" "$WORK_DIR/report.legacy" &&
+       ! cmp -s "$summary_backup" <(render_summary); then
+        die 'Сводка panel-summary.md изменена. Не перезаписываю её.'
+    fi
+    log "IP A: $old_mgmt → $MGMT_IP. Вход: $old_ip/$old_prefix → $CLIENT_IP/$CLIENT_PREFIX."
+    log 'После проверки конфигов, работающей ноды и внешнего IP изменятся только settings.conf и panel-summary.md.'
+    if ! menu_confirm 'Сохранить эти IP с резервной копией без перезапуска ноды?'; then log 'Синхронизация отменена.'; return; fi
+    check_sync_files
+    verify_synced_node
+    ip_snapshot > /dev/null || die 'Во время проверки изменилась сеть. Повторите синхронизацию.'
+    if [[ -L $STATE_DIR/settings.conf || -L $STATE_DIR/panel-summary.md ]] ||
+       ! cmp -s "$settings_backup" "$STATE_DIR/settings.conf" || ! cmp -s "$summary_backup" "$STATE_DIR/panel-summary.md"; then
+        die 'Файлы состояния изменились во время проверки. Повторите синхронизацию.'
+    fi
+    backup=$(mktemp -d "$STATE_DIR/ip-backup.XXXXXXXX")
+    mv "$settings_backup" "$summary_backup" "$backup/"
+    settings_backup=$backup/settings.conf summary_backup=$backup/panel-summary.md
+    log "Резервная копия: $backup"
+    trap rollback_publications EXIT
+    commit_publications
+    trap - EXIT
+    ok 'IP синхронизированы. Сеть и службы не перезапускались.'
+    log 'Сверьте Address в панели и DNS клиентского входа, затем выполните remnainstall --check.'
+)
+
 # Keep the API, DIRECT and client bindings in a single transaction. EXIT needs
 # the state after errexit unwinds locals, so rollback data lives in this subshell.
 begin_network_change() {
@@ -5615,6 +5760,14 @@ move_node_ips() (
     if [[ $ONLY == replace-ip ]]; then
         replacing=1
         [[ -z $SECOND_IP || $NETWORK_MODE == dual ]] || die 'Замена B доступна только в dual. В single задайте --mgmt-ip для общего адреса.'
+        # A change always affects Compose. If it is already different, do not
+        # stop a live node or ask to recreate it before checking for a completed move.
+        if [[ -n $NEW_MGMT_IP && $NEW_MGMT_IP != "$MGMT_IP" && -z $SECOND_IP$OVERRIDE_SOURCE &&
+              -f $NODE_DIR/compose.yaml && ! -L $NODE_DIR/compose.yaml ]] && ! cmp -s "$NODE_DIR/compose.yaml" <(render_compose); then
+            ((NON_INTERACTIVE == 0)) || die 'Проверьте перенесённую ноду в терминале: remnainstall --only sync-ip.'
+            sync_node_ips
+            return
+        fi
         plan_management_ip
         if [[ $adopt == 0 || $OVERRIDE_SOURCE == 0 ]]; then log 'Изменения отменены.'; return; fi
         if [[ -z $NEW_MGMT_IP$SECOND_IP ]]; then
@@ -5904,7 +6057,8 @@ menu_network() {
     local -a args
     menu_items 'Публикации Docker / host (без nginx)' 'Перейти с одного IPv4 на два' \
         'Заменить входящий IP B (dual)' 'Маршрутизация двух карт' 'Системный DNS' \
-        'Заменить основной IP A (API и выход DIRECT)' 'Монитор IPv4 · адреса A/B и исходящий src'
+        'Заменить основной IP A (API и выход DIRECT)' 'Монитор IPv4 · адреса A/B и исходящий src' \
+        'Синхронизировать настройки с действующими IP без перезапуска'
     prompt action 'Сеть (0 — назад)' 0
     case $action in
         0) return ;;
@@ -5949,6 +6103,7 @@ menu_network() {
                 3) menu_run --only ip-monitor off ;;
                 *) warn 'Выберите 1, 2, 3 или 0.' ;;
             esac ;;
+        8) menu_run --only sync-ip ;;
         *) warn 'Выберите пункт сети из списка.' ;;
     esac
 }
@@ -6268,6 +6423,7 @@ install_node() {
         return
     fi
     if [[ $ONLY == ports ]]; then PHASE=ports; change_ports; return; fi
+    if [[ $ONLY == sync-ip ]]; then PHASE=$ONLY; sync_node_ips; return; fi
     if [[ $ONLY == second-ip || $ONLY == replace-ip ]]; then PHASE=$ONLY; move_node_ips; return; fi
     if [[ $ONLY == routing ]]; then
         configure_routing

@@ -178,6 +178,20 @@ Background monitoring is opt-in. Every 15 seconds the monitor rereads settings a
 
 Confirm the roles with your provider, especially for two `/32`s on one NIC. If A changed, use the new A for SSH or the provider console. Replace A via **4 → 6**, B via **4 → 3**, or both via **6 → 4 → 2**. Update the panel Address and client DNS as needed, then run `remnainstall --check`.
 
+### Sync IPs without restarting — Network → 8
+
+If the monitor reports the old IP but the node **is already running on the new one**, choose **4 → 8** or run:
+
+```bash
+remnainstall --only sync-ip
+```
+
+Connect through the current A or use the provider console. In `single`, the outgoing `src` identifies the shared IP and the interface supplies the prefix. In `dual`, B must match the managed `remna-address.service` on its original NIC. Address order does not matter. If Compose has already moved when you replace A via **4 → 6**, the wizard offers synchronization instead of recreating the container.
+
+Check the proposed addresses. Enter cancels; `--non-interactive` is not supported. The script checks configuration files, live bindings, Docker networking, external IPs and, where applicable, nginx, TLS and the shaper. A partial move or unrecognized edits stop the operation. If only the OS address changed, use regular replacement instead.
+
+After verification, the script backs up the previous settings and report in `/opt/remna-install/ip-backup.*` and updates only `settings.conf` and `panel-summary.md`. Neither the container nor services are restarted. Check the panel Address, DNS and `remnainstall --check` separately.
+
 ### Diagnostics
 
 After applying your profile, run diagnostics on the same VPS:
@@ -369,7 +383,7 @@ remnainstall --only replace-ip --mgmt-ip 192.0.2.11
 remnainstall --only replace-ip --mgmt-ip 192.0.2.11 --client-ip 192.0.2.30 --client-prefix 32
 ```
 
-**Changing A recreates RemnaNode and interrupts connections.** The API binding and DIRECT egress move to A. Changing only A on a `dual` node leaves B, its nginx listeners and the shaper configuration alone. The Docker bridge must be dedicated to the node; the subnet and gateway are preserved.
+**Moving A recreates RemnaNode and interrupts connections.** If the node already moved, use **4 → 8** to sync without a restart. A regular replacement moves the API binding and DIRECT egress to A. Changing only A on a `dual` node leaves B, its nginx listeners and the shaper configuration alone. The Docker bridge must be dedicated to the node; the subnet and gateway are preserved.
 
 Update the node **Address** in Remnawave without changing its port. If the client address moved too, update DNS or the client endpoint. Xray may wait for the profile until the panel connects to the new API. Then run `remnainstall --check`. Rollback restores the configuration, not an address revoked by the provider.
 
